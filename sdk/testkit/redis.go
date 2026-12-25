@@ -13,29 +13,26 @@ import (
 
 const redisImage = "redis:8.8.1"
 
-// RedisFixture holds connection metadata for the process-shared Redis 8
-// container.
+// RedisFixture 保存进程内共享的 Redis 8 容器连接信息。
 type RedisFixture struct {
 	Addr string
 }
 
-// IsolatedRedis binds a Redis client to a unique per-test key prefix and cleans
-// up keys under that prefix when the test completes.
+// IsolatedRedis 将 Redis 客户端与当前测试独占的键前缀绑定，并在测试结束时自动清理该前缀下的所有键。
 type IsolatedRedis struct {
 	Addr   string
 	Prefix string
 	Client *redis.Client
 }
 
-// Key prefixes a logical Redis key with the test's isolated namespace.
+// Key 为逻辑键名自动加上当前测试的隔离前缀，防止并行测试之间键名冲突。
 func (r *IsolatedRedis) Key(name string) string {
 	return r.Prefix + name
 }
 
 var sharedRedis sharedFixture[RedisFixture]
 
-// SharedRedis returns the process-shared Redis 8 container fixture, starting it
-// lazily on first use.
+// SharedRedis 返回进程内共享的 Redis 8 容器夹具，首次调用时懒启动。
 func SharedRedis(t testing.TB) *RedisFixture {
 	t.Helper()
 	return sharedRedis.get(t, func(ctx context.Context) (*RedisFixture, error) {
@@ -58,8 +55,8 @@ func SharedRedis(t testing.TB) *RedisFixture {
 	})
 }
 
-// NewIsolatedPrefix allocates a unique Redis key prefix and returns a ready
-// client whose keys are automatically deleted on test cleanup.
+// NewIsolatedPrefix 分配一个随机 Redis 键前缀并返回已验证连通性的客户端；
+// 测试结束后通过 SCAN 游标分批删除该前缀下的所有键并关闭客户端。
 func (f *RedisFixture) NewIsolatedPrefix(t testing.TB) *IsolatedRedis {
 	t.Helper()
 	prefix := fmt.Sprintf("t:%s:", randomHex(6))
@@ -76,6 +73,7 @@ func (f *RedisFixture) NewIsolatedPrefix(t testing.TB) *IsolatedRedis {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()
 
+		// 使用非阻塞 SCAN 游标循环删除，避免 KEYS * 阻塞共享 Redis 实例。
 		var cursor uint64
 		for {
 			keys, next, err := client.Scan(cleanCtx, cursor, prefix+"*", 200).Result()

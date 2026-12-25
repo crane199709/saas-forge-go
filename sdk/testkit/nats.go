@@ -15,14 +15,12 @@ import (
 
 const natsImage = "nats:2.11-alpine"
 
-// NATSFixture holds connection metadata for the process-shared NATS JetStream
-// container.
+// NATSFixture 保存进程内共享的 NATS JetStream 容器连接信息。
 type NATSFixture struct {
 	URL string
 }
 
-// IsolatedStream represents a dedicated JetStream stream and subject prefix for
-// a single test case.
+// IsolatedStream 表示为单个测试用例分配的独立 JetStream 流（Stream）与主题前缀（Subject Prefix）。
 type IsolatedStream struct {
 	URL           string
 	StreamName    string
@@ -32,15 +30,14 @@ type IsolatedStream struct {
 	Stream        jetstream.Stream
 }
 
-// Subject builds a full NATS subject under the test's isolated subject prefix.
+// Subject 在当前测试的隔离主题前缀下拼接完整的 NATS 主题名（如 "test.events.a1b2.tenant.created"）。
 func (s *IsolatedStream) Subject(suffix string) string {
 	return s.SubjectPrefix + "." + strings.TrimPrefix(suffix, ".")
 }
 
 var sharedNATS sharedFixture[NATSFixture]
 
-// SharedNATS returns the process-shared NATS JetStream container fixture,
-// starting it lazily on first use.
+// SharedNATS 返回进程内共享的 NATS JetStream 容器夹具；首次调用时懒启动（启用 -js 与 8222 监控端口）。
 func SharedNATS(t testing.TB) *NATSFixture {
 	t.Helper()
 	return sharedNATS.get(t, func(ctx context.Context) (*NATSFixture, error) {
@@ -63,8 +60,8 @@ func SharedNATS(t testing.TB) *NATSFixture {
 	})
 }
 
-// NewIsolatedStream creates a dedicated JetStream stream and subject namespace
-// for the test, deleting the stream and closing the connection on cleanup.
+// NewIsolatedStream 为单个测试用例创建独立的内存模式 JetStream 流和主题命名空间，
+// 并通过 t.Cleanup 注册自动回收回调，在测试结束后删除流并关闭连接。
 func (f *NATSFixture) NewIsolatedStream(t testing.TB, baseName string) *IsolatedStream {
 	t.Helper()
 	cleanBase := sanitizeIdentifier(baseName)
@@ -85,6 +82,7 @@ func (f *NATSFixture) NewIsolatedStream(t testing.TB, baseName string) *Isolated
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
+	// NATS 主题通配符 ".>" 匹配该前缀下的任意多级子主题。
 	stream, err := js.CreateStream(ctx, jetstream.StreamConfig{
 		Name:     streamName,
 		Subjects: []string{subjectPrefix + ".>"},
@@ -95,6 +93,7 @@ func (f *NATSFixture) NewIsolatedStream(t testing.TB, baseName string) *Isolated
 		t.Fatalf("testkit: create jetstream stream %s: %v", streamName, err)
 	}
 
+	// t.Cleanup 会在该测试及其全部子测试完成后自动执行，无论测试通过还是失败。
 	t.Cleanup(func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cleanCancel()

@@ -18,6 +18,7 @@ import (
 	"github.com/crane199709/saas-forge-go/sdk/testkit"
 )
 
+// composeFile 仅声明本测试关心的 docker-compose.yml 子集字段，供 yaml.Unmarshal 解析校验。
 type composeFile struct {
 	Services map[string]struct {
 		Image   string   `yaml:"image"`
@@ -25,6 +26,8 @@ type composeFile struct {
 	} `yaml:"services"`
 }
 
+// TestDockerComposeContainsOnlyGoNativeStack 校验 deploy/docker-compose.yml 严格遵守 ADR-0001：
+// 仅包含 Go 原生基础设施栈（PostgreSQL 17、Redis 8、NATS JetStream、S3），不包含已移除的 Nacos/RocketMQ。
 func TestDockerComposeContainsOnlyGoNativeStack(t *testing.T) {
 	raw, err := os.ReadFile("docker-compose.yml")
 	if err != nil {
@@ -78,6 +81,8 @@ func TestDockerComposeContainsOnlyGoNativeStack(t *testing.T) {
 	}
 }
 
+// TestPostgresInitScriptsProvisionCoreAndDemoSchemas 启动干净的 PostgreSQL 17 容器并挂载
+// deploy/postgres/init 初始化脚本，端到端验证 ltree 扩展、双角色最小权限以及跨 Schema 隔离。
 func TestPostgresInitScriptsProvisionCoreAndDemoSchemas(t *testing.T) {
 	initDir, err := filepath.Abs(filepath.Join("postgres", "init"))
 	if err != nil {
@@ -87,6 +92,7 @@ func TestPostgresInitScriptsProvisionCoreAndDemoSchemas(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
+	// 将本地初始化 SQL 拷贝到容器的 /docker-entrypoint-initdb.d/，PostgreSQL 首次启动时会自动执行。
 	container, err := testkit.StartContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
 			Image:        "postgres:17-alpine",
@@ -146,7 +152,7 @@ func TestPostgresInitScriptsProvisionCoreAndDemoSchemas(t *testing.T) {
 	}
 	defer func() { _ = adminConn.Close(ctx) }()
 
-	// Verify extensions.ltree exists.
+	// 校验 ltree 扩展已安装到共享的 extensions Schema 中（用于部门树 ABAC 查询）。
 	var extSchema string
 	if err := adminConn.QueryRow(
 		ctx,
@@ -161,7 +167,7 @@ func TestPostgresInitScriptsProvisionCoreAndDemoSchemas(t *testing.T) {
 		t.Fatalf("expected ltree in extensions schema, got %q", extSchema)
 	}
 
-	// Verify schemas and restricted roles for core and demo.
+	// 校验 core 与 demo 两个服务的 Schema 归属及迁移/运行期角色的最小权限约束。
 	for _, svc := range []string{"core", "demo"} {
 		migrator := svc + "_migrator"
 		app := svc + "_app"
@@ -198,8 +204,8 @@ func TestPostgresInitScriptsProvisionCoreAndDemoSchemas(t *testing.T) {
 		}
 	}
 
-	// Verify cross-schema isolation: core_migrator creates table, core_app can read/write,
-	// demo_app cannot access core's table.
+	// 校验跨 Schema 隔离与角色分工：
+	// core_migrator 可建表 -> core_app 可读写但不可建表 -> demo_app 无权访问 core 的表。
 	coreMig, err := pgx.Connect(ctx, pgURL("core_migrator", "core_migrator"))
 	if err != nil {
 		t.Fatalf("connect core_migrator: %v", err)

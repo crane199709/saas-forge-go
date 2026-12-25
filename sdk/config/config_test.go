@@ -12,6 +12,7 @@ import (
 	"github.com/crane199709/saas-forge-go/sdk/config"
 )
 
+// dbConfig 和 sampleConfig 是测试用的强类型配置结构体，演示 yaml/env/required/default tag 的组合用法。
 type dbConfig struct {
 	AppDSN      config.Secret `yaml:"app_dsn" env:"DB_APP_DSN" required:"true"`
 	MigratorDSN config.Secret `yaml:"migrator_dsn" env:"DB_MIGRATOR_DSN" required:"true"`
@@ -26,6 +27,7 @@ type sampleConfig struct {
 	Database     dbConfig      `yaml:"database"`
 }
 
+// Validate 实现 config.Validator 接口，用于校验业务级配置约束。
 func (c sampleConfig) Validate() error {
 	if c.Database.MaxConns <= 0 {
 		return errors.New("database.max_conns must be positive")
@@ -33,6 +35,7 @@ func (c sampleConfig) Validate() error {
 	return nil
 }
 
+// mapEnv 将内存 map 包装为环境变量查找函数，避免测试污染或依赖宿主机真实环境变量。
 func mapEnv(values map[string]string) func(string) (string, bool) {
 	return func(key string) (string, bool) {
 		v, ok := values[key]
@@ -40,6 +43,7 @@ func mapEnv(values map[string]string) func(string) (string, bool) {
 	}
 }
 
+// TestLoad_FailsFastWhenRequiredFieldsMissing 验证缺失必填项时会一次性汇总所有缺失的环境变量并快速失败。
 func TestLoad_FailsFastWhenRequiredFieldsMissing(t *testing.T) {
 	_, err := config.Load[sampleConfig](config.WithEnvLookup(mapEnv(map[string]string{})))
 	if err == nil {
@@ -53,6 +57,7 @@ func TestLoad_FailsFastWhenRequiredFieldsMissing(t *testing.T) {
 	}
 }
 
+// TestLoad_RejectsWhitespaceOnlyRequiredValues 验证必填字段仅包含空白字符时仍会被判为空值。
 func TestLoad_RejectsWhitespaceOnlyRequiredValues(t *testing.T) {
 	_, err := config.Load[sampleConfig](config.WithEnvLookup(mapEnv(map[string]string{
 		"LISTEN_ADDR":     "   ",
@@ -64,6 +69,7 @@ func TestLoad_RejectsWhitespaceOnlyRequiredValues(t *testing.T) {
 	}
 }
 
+// TestLoad_MergesYAMLWithEnvOverrideAndDefaults 验证配置合并优先级：环境变量 > YAML > default tag。
 func TestLoad_MergesYAMLWithEnvOverrideAndDefaults(t *testing.T) {
 	yamlData := []byte(`
 listen_addr: ":8080"
@@ -105,6 +111,7 @@ database:
 	}
 }
 
+// TestLoad_RejectsSecretWithDefaultTag 验证 Secret 类型声明 default tag 会直接报错，杜绝硬编码密钥。
 func TestLoad_RejectsSecretWithDefaultTag(t *testing.T) {
 	type badConfig struct {
 		SigningKey config.Secret `env:"SIGNING_KEY" default:"hardcoded-secret"`
@@ -115,6 +122,7 @@ func TestLoad_RejectsSecretWithDefaultTag(t *testing.T) {
 	}
 }
 
+// TestLoad_RunsCustomValidateHook 验证 Load 会自动执行结构体实现的 Validate() 方法。
 func TestLoad_RunsCustomValidateHook(t *testing.T) {
 	_, err := config.Load[sampleConfig](config.WithEnvLookup(mapEnv(map[string]string{
 		"LISTEN_ADDR":     ":8080",
@@ -127,6 +135,7 @@ func TestLoad_RunsCustomValidateHook(t *testing.T) {
 	}
 }
 
+// TestSecret_RedactsInStringJSONAndSlog 验证 Secret 在 String()、JSON 序列化和 slog 日志中均自动脱敏。
 func TestSecret_RedactsInStringJSONAndSlog(t *testing.T) {
 	raw := "super-secret-value-123"
 	sec := config.Secret(raw)
@@ -156,6 +165,7 @@ func TestSecret_RedactsInStringJSONAndSlog(t *testing.T) {
 	}
 }
 
+// TestMustLoad_PanicsOnFailure 验证 MustLoad 遇到配置加载失败时会触发 panic（通过 defer + recover 捕获验证）。
 func TestMustLoad_PanicsOnFailure(t *testing.T) {
 	defer func() {
 		if r := recover(); r == nil {
@@ -165,6 +175,9 @@ func TestMustLoad_PanicsOnFailure(t *testing.T) {
 	_ = config.MustLoad[sampleConfig](config.WithEnvLookup(mapEnv(map[string]string{})))
 }
 
+// TestLoad_PreservesExplicitZeroValuesOverDefaultsAndPopulatesPointerSubStruct 验证：
+// 1. YAML/环境变量中显式提供的零值（false、0、0s）不会被 default tag 覆盖；
+// 2. 指针嵌套结构体在存在对应环境变量时会被自动初始化。
 func TestLoad_PreservesExplicitZeroValuesOverDefaultsAndPopulatesPointerSubStruct(t *testing.T) {
 	type tlsConfig struct {
 		Enabled bool `yaml:"enabled" env:"TLS_ENABLED" default:"true"`
@@ -177,7 +190,7 @@ func TestLoad_PreservesExplicitZeroValuesOverDefaultsAndPopulatesPointerSubStruc
 		TLS         *tlsConfig    `yaml:"tls"`
 	}
 
-	// Explicit zero values from YAML and env must NOT be overwritten by default tags.
+	// 来自 YAML 和环境变量的显式零值不得被 default tag 覆写。
 	cfg, err := config.Load[zeroTestConfig](
 		config.WithYAMLBytes([]byte("enable_cache: false\nretry_count: 0\n")),
 		config.WithEnvLookup(mapEnv(map[string]string{
@@ -202,6 +215,8 @@ func TestLoad_PreservesExplicitZeroValuesOverDefaultsAndPopulatesPointerSubStruc
 	}
 }
 
+// TestLoad_InvalidEnvValueReportsSingleParseErrorWithoutMissingNoise 验证环境变量格式解析失败时，
+// 只报告解析错误，不附带误导性的“缺失或为空”噪声。
 func TestLoad_InvalidEnvValueReportsSingleParseErrorWithoutMissingNoise(t *testing.T) {
 	type intReqConfig struct {
 		Port int `env:"PORT" required:"true"`

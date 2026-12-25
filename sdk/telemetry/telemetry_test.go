@@ -17,6 +17,10 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
+// TestLogger_RedactsBuiltInAndCustomSensitiveFieldsAndInjectsTraceID 验证日志器能够：
+// 1. 自动脱敏内置敏感字段（password、authorization、分组内的 dsn）；
+// 2. 执行自定义 Redactor 脱敏钩子；
+// 3. 自动注入当前 OTel Span 的 trace_id 与固定的 service 字段。
 func TestLogger_RedactsBuiltInAndCustomSensitiveFieldsAndInjectsTraceID(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	shutdown, tp, err := telemetry.InitTracing(context.Background(), telemetry.TraceConfig{
@@ -80,6 +84,8 @@ func TestLogger_RedactsBuiltInAndCustomSensitiveFieldsAndInjectsTraceID(t *testi
 	}
 }
 
+// TestHTTPMiddleware_PropagatesW3CTraceparentAndWritesXTraceIDOn204 验证入站 traceparent
+// 能被正确提取并继续注入到出站请求头，同时 204 无响应体接口也会返回一致的 X-Trace-Id。
 func TestHTTPMiddleware_PropagatesW3CTraceparentAndWritesXTraceIDOn204(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	shutdown, tp, err := telemetry.InitTracing(context.Background(), telemetry.TraceConfig{
@@ -124,6 +130,8 @@ func TestHTTPMiddleware_PropagatesW3CTraceparentAndWritesXTraceIDOn204(t *testin
 	}
 }
 
+// TestHTTPMiddleware_GeneratesTraceIDWhenMissing 验证请求未携带 traceparent 时，
+// 中间件会自动生成 32 位十六进制的 trace_id 并写入响应头。
 func TestHTTPMiddleware_GeneratesTraceIDWhenMissing(t *testing.T) {
 	handler := telemetry.HTTPMiddleware("demo-svc")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if telemetry.TraceIDFromContext(r.Context()) == "" {
@@ -142,6 +150,9 @@ func TestHTTPMiddleware_GeneratesTraceIDWhenMissing(t *testing.T) {
 	}
 }
 
+// TestLogger_RedactsSensitiveGroupsAndKeepsTraceIDAtTopLevelWithGroup 验证：
+// 1. 敏感分组（如 credentials）下的子字段即使键名为普通词（value）也会被脱敏；
+// 2. 使用 WithGroup 后，trace_id 依然保持在 JSON 顶层而非嵌套在分组对象内。
 func TestLogger_RedactsSensitiveGroupsAndKeepsTraceIDAtTopLevelWithGroup(t *testing.T) {
 	exporter := tracetest.NewInMemoryExporter()
 	shutdown, tp, err := telemetry.InitTracing(context.Background(), telemetry.TraceConfig{
@@ -189,6 +200,8 @@ func TestLogger_RedactsSensitiveGroupsAndKeepsTraceIDAtTopLevelWithGroup(t *test
 	}
 }
 
+// TestInjectHTTPHeaders_WorksEvenWithEmptyGlobalPropagator 验证即使全局未配置 Propagator，
+// InjectHTTPHeaders 也会回退到默认 W3C TraceContext 透传器，正常写入 Traceparent。
 func TestInjectHTTPHeaders_WorksEvenWithEmptyGlobalPropagator(t *testing.T) {
 	prev := otel.GetTextMapPropagator()
 	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())

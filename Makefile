@@ -1,7 +1,7 @@
 SHELL := /usr/bin/env bash
 COMPOSE_FILE := deploy/docker-compose.yml
 
-.PHONY: infra-up infra-down infra-reset build check-sdk-deps lint sqlc-generate sqlc-verify test verify-baseline
+.PHONY: infra-up infra-down infra-reset build check-sdk-deps check-guards lint sqlc-generate sqlc-verify test verify-baseline
 
 infra-up:
 	docker compose -f $(COMPOSE_FILE) up -d
@@ -25,14 +25,17 @@ check-sdk-deps:
 		exit 1; \
 	fi
 
-lint:
+check-guards:
+	go run ./scripts/repoguard
+
+lint: check-guards
 	golangci-lint run ./...
 	cd sdk && GOWORK=off golangci-lint run --config ../.golangci.yml ./...
 
 sqlc-generate:
 	sqlc generate
 
-# sqlc verify requires remote sqlc Cloud; local offline equivalent is sqlc compile + sqlc diff.
+# sqlc verify 依赖远端 sqlc Cloud；本地离线等价校验为 sqlc compile + sqlc diff。
 sqlc-verify:
 	sqlc compile
 	sqlc diff

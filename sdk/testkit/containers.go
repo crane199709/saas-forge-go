@@ -1,6 +1,5 @@
-// Package testkit provides shared testcontainers-go fixtures with per-test
-// isolation for PostgreSQL 17, Redis 8, NATS JetStream, and S3-compatible
-// object storage.
+// Package testkit 基于 testcontainers-go 为集成测试提供进程内复用的基础设施容器夹具（Fixture），
+// 覆盖 PostgreSQL 17、Redis 8、NATS JetStream 与兼容 S3 的对象存储，并为每个测试提供独立的库/前缀/流/桶隔离。
 package testkit
 
 import (
@@ -18,12 +17,15 @@ import (
 
 const containerStartupTimeout = 2 * time.Minute
 
+// sharedFixture 使用泛型 + sync.Once 实现进程级懒加载单例：
+// 同一测试进程内多个并发用例调用 SharedPostgres/SharedRedis 等时，对应容器只启动一次，之后直接复用。
 type sharedFixture[T any] struct {
 	once sync.Once
 	val  *T
 	err  error
 }
 
+// get 在首次调用时执行 initFn 启动共享容器；若启动失败则直接标记当前测试失败。
 func (s *sharedFixture[T]) get(t testing.TB, initFn func(ctx context.Context) (*T, error)) *T {
 	t.Helper()
 	s.once.Do(func() {
@@ -37,6 +39,7 @@ func (s *sharedFixture[T]) get(t testing.TB, initFn func(ctx context.Context) (*
 	return s.val
 }
 
+// startAndResolvePort 启动容器、登记到全局清理列表，并返回宿主机地址与映射后的随机端口。
 func startAndResolvePort(
 	ctx context.Context,
 	name string,
@@ -63,9 +66,9 @@ func startAndResolvePort(
 	return host, mp.Port(), nil
 }
 
-// StartContainer starts a testcontainers-go container and retries transient
-// Ryuk reaper startup races that occur when `go test ./...` executes multiple
-// test packages in parallel under the same test session.
+// StartContainer 启动一个 testcontainers-go 容器，并对 Ryuk 清理守护容器的瞬时竞态错误自动重试。
+// 当 `go test ./...` 并行运行多个测试包时，多个进程可能同时争抢启动同一个 Ryuk reaper，
+// 通过线性退避重试可以避免偶发失败。
 func StartContainer(ctx context.Context, req testcontainers.GenericContainerRequest) (testcontainers.Container, error) {
 	const maxAttempts = 6
 	var lastErr error
@@ -78,6 +81,7 @@ func StartContainer(ctx context.Context, req testcontainers.GenericContainerRequ
 		if !isTransientReaperRace(err) {
 			return nil, err
 		}
+		// 使用 select 同时监听 context 取消与退避定时器，避免测试超时时死等。
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -87,6 +91,7 @@ func StartContainer(ctx context.Context, req testcontainers.GenericContainerRequ
 	return nil, lastErr
 }
 
+// isTransientReaperRace 判断错误是否为 testcontainers Ryuk reaper 并发启动引发的可重试瞬态错误。
 func isTransientReaperRace(err error) bool {
 	if err == nil {
 		return false
@@ -108,8 +113,8 @@ func registerContainer(c testcontainers.Container) {
 	containers = append(containers, c)
 }
 
-// CleanupAll terminates all shared containers started in the current test
-// process. Call it from TestMain after m.Run() completes.
+// CleanupAll 销毁当前测试进程中启动的所有共享容器。
+// 应在测试包的 TestMain 中、m.Run() 返回之后调用，确保测试结束后及时释放 Docker 资源。
 func CleanupAll() {
 	cleanupMu.Lock()
 	active := containers
@@ -123,6 +128,7 @@ func CleanupAll() {
 	}
 }
 
+// randomHex 生成指定字节数的随机十六进制后缀，用于构造隔离的数据库名、Redis 前缀、NATS 流名和 S3 桶名。
 func randomHex(numBytes int) string {
 	buf := make([]byte, numBytes)
 	if _, err := rand.Read(buf); err != nil {
@@ -131,6 +137,7 @@ func randomHex(numBytes int) string {
 	return hex.EncodeToString(buf)
 }
 
+// sanitizeIdentifier 将服务名清洗为仅含小写字母、数字和下划线的合法标识符，避免拼接 SQL/主题名时出错。
 func sanitizeIdentifier(raw string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(raw) {

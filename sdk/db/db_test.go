@@ -16,9 +16,13 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// 下方的 //go:embed 是 Go 编译器指令（注意 // 与 go: 之间不能有空格），
+// 会在编译阶段把测试迁移 SQL 文件打包进二进制中，供 goose 读取。
+//
 //go:embed testdata/migrations/*.sql
 var testMigrationsFS embed.FS
 
+// TestUUIDv7_GeneratesValidMonotonicVersion7IDs 验证生成的 UUID 版本号为 7 且每次调用互不重复。
 func TestUUIDv7_GeneratesValidMonotonicVersion7IDs(t *testing.T) {
 	id1, err := db.NewUUIDv7()
 	if err != nil {
@@ -33,6 +37,8 @@ func TestUUIDv7_GeneratesValidMonotonicVersion7IDs(t *testing.T) {
 	}
 }
 
+// TestAuditHelpers_PopulateStandardColumnsFromAuthContext 验证新建、更新、逻辑删除审计列
+// 能正确从认证上下文提取操作人，并在缺少操作人时返回 ErrMissingActor。
 func TestAuditHelpers_PopulateStandardColumnsFromAuthContext(t *testing.T) {
 	if _, err := db.NewCreateAudit(context.Background()); !errors.Is(err, db.ErrMissingActor) {
 		t.Fatalf("expected ErrMissingActor on empty context, got: %v", err)
@@ -70,6 +76,8 @@ func TestAuditHelpers_PopulateStandardColumnsFromAuthContext(t *testing.T) {
 	}
 }
 
+// TestWithTenantTx_RejectsMissingOrInvalidActiveTenantBeforeDB 验证在触达数据库前，
+// 缺失或非法格式的 Active Tenant 就会立即返回对应哨兵错误。
 func TestWithTenantTx_RejectsMissingOrInvalidActiveTenantBeforeDB(t *testing.T) {
 	if err := db.WithTenantTx(context.Background(), nil, func(_ context.Context, _ pgx.Tx) error {
 		return nil
@@ -85,6 +93,7 @@ func TestWithTenantTx_RejectsMissingOrInvalidActiveTenantBeforeDB(t *testing.T) 
 	}
 }
 
+// TestDSNParseErrors_DoNotLeakCredentials 验证非法 DSN 解析报错时不会把连接串中的密码泄露到错误文本中。
 func TestDSNParseErrors_DoNotLeakCredentials(t *testing.T) {
 	malformedDSN := "postgres://admin:super_secret_pw%ZZ@localhost:5432/app"
 
@@ -109,12 +118,14 @@ func TestDSNParseErrors_DoNotLeakCredentials(t *testing.T) {
 	}
 }
 
+// TestPostgres17_ForceRLSTenantIsolation 基于真实的 PostgreSQL 17 容器，端到端验证：
+// 独立迁移账号建表 + 应用受限账号运行 + FORCE RLS 强隔离 + 连接池复用无跨租户泄漏。
 func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 	iso := testkit.SharedPostgres(t).NewIsolatedService(t, "sdk_rls_test")
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	// 1. Run embedded goose migrations with the dedicated migrator account.
+	// 1. 使用独立的迁移账号执行嵌入二进制中的 goose 迁移脚本。
 	results, err := db.Migrate(ctx, db.MigrateConfig{
 		MigratorDSN:  iso.MigratorURL,
 		MigrationsFS: testMigrationsFS,
@@ -127,7 +138,7 @@ func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 		t.Fatalf("applied %d migrations, want 1", len(results))
 	}
 
-	// 2. Open runtime pool with the restricted app account (NOSUPERUSER, NOBYPASSRLS).
+	// 2. 使用受限的运行期应用账号（NOSUPERUSER、NOBYPASSRLS）打开连接池。
 	pool, err := db.OpenPool(ctx, db.PoolConfig{DSN: iso.AppURL, MaxConns: 2})
 	if err != nil {
 		t.Fatalf("db.OpenPool failed: %v", err)
@@ -162,14 +173,14 @@ func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 		return err
 	}
 
-	// 3. Insert into Tenant A via TenantTx succeeds.
+	// 3. 在 Tenant A 的 TenantTx 中写入属于 Tenant A 的数据应成功。
 	if err := db.WithTenantTx(ctxA, pool, func(c context.Context, tx pgx.Tx) error {
 		return insertRecord(c, tx, recAID, tenantA, "Alpha Record")
 	}); err != nil {
 		t.Fatalf("insert Tenant A record failed: %v", err)
 	}
 
-	// 4. Attempting to write a Tenant B row inside Tenant A's TenantTx MUST be blocked by FORCE RLS WITH CHECK.
+	// 4. 在 Tenant A 的事务中伪造写入 Tenant B 的数据，必须被 FORCE RLS 的 WITH CHECK 策略拒绝（SQLSTATE 42501）。
 	err = db.WithTenantTx(ctxA, pool, func(c context.Context, tx pgx.Tx) error {
 		return insertRecord(c, tx, db.MustUUIDv7(), tenantB, "Forged Cross-Tenant Row")
 	})
@@ -181,14 +192,14 @@ func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 		t.Errorf("expected SQLSTATE 42501 (insufficient_privilege), got: %v", err)
 	}
 
-	// 5. Insert into Tenant B via Tenant B's TenantTx succeeds.
+	// 5. 在 Tenant B 的 TenantTx 中写入属于 Tenant B 的数据应成功。
 	if err := db.WithTenantTx(ctxB, pool, func(c context.Context, tx pgx.Tx) error {
 		return insertRecord(c, tx, recBID, tenantB, "Beta Record")
 	}); err != nil {
 		t.Fatalf("insert Tenant B record failed: %v", err)
 	}
 
-	// 6. Querying under Tenant B MUST only return Tenant B's record (even without WHERE tenant_id = ...!).
+	// 6. 在 Tenant B 上下文中查询时，即使 SQL 未手写 WHERE tenant_id = ...，也只能看到 Tenant B 的记录。
 	titlesB, err := db.WithTenantTxResult(ctxB, pool, func(c context.Context, tx pgx.Tx) ([]string, error) {
 		rows, err := tx.Query(c, `SELECT title FROM demo_records WHERE NOT deleted`)
 		if err != nil {
@@ -212,7 +223,7 @@ func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 		t.Fatalf("Tenant B saw %v, want [Beta Record]", titlesB)
 	}
 
-	// 7. Updating Tenant A's record by ID inside Tenant B's tx MUST affect 0 rows.
+	// 7. 在 Tenant B 的事务中按主键尝试修改 Tenant A 的记录，影响行数必须为 0。
 	affected, err := db.WithTenantTxResult(ctxB, pool, func(c context.Context, tx pgx.Tx) (int64, error) {
 		tag, err := tx.Exec(c, `UPDATE demo_records SET title = 'Tampered' WHERE id = $1`, recAID)
 		if err != nil {
@@ -227,8 +238,8 @@ func TestPostgres17_ForceRLSTenantIsolation(t *testing.T) {
 		t.Fatalf("Tenant B updated %d rows belonging to Tenant A, want 0", affected)
 	}
 
-	// 8. Without setting app.current_tenant_id (outside TenantTx, reusing pooled connection):
-	//    SELECT must return 0 rows and INSERT must be rejected by FORCE RLS.
+	// 8. 脱离 TenantTx 直接复用连接池（未设置 app.current_tenant_id）：
+	//    SELECT 必须返回 0 行（证明前序事务的租户配置未泄漏到连接上），INSERT 必须被 FORCE RLS 拒绝。
 	var visibleWithoutTenant int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM demo_records`).Scan(&visibleWithoutTenant); err != nil {
 		t.Fatalf("raw query without tenant context failed: %v", err)

@@ -21,8 +21,7 @@ const (
 	s3Region    = "us-east-1"
 )
 
-// S3Fixture holds connection metadata for the process-shared S3-compatible
-// storage container.
+// S3Fixture 保存进程内共享的兼容 S3 对象存储容器连接信息。
 type S3Fixture struct {
 	Endpoint  string
 	Region    string
@@ -30,17 +29,16 @@ type S3Fixture struct {
 	SecretKey string
 }
 
-// IsolatedBucket represents a dedicated S3 bucket provisioned for a single test.
+// IsolatedBucket 表示为单个测试用例创建的独立 S3 存储桶（Bucket）及其 AWS SDK 客户端。
 type IsolatedBucket struct {
-	S3Fixture
-	Bucket string
-	Client *s3.Client
+	S3Fixture // 匿名嵌入连接元信息，可直接访问 Endpoint/Region/AccessKey/SecretKey
+	Bucket    string
+	Client    *s3.Client
 }
 
 var sharedS3 sharedFixture[S3Fixture]
 
-// SharedS3 returns the process-shared S3-compatible container fixture, starting
-// it lazily on first use.
+// SharedS3 返回进程内共享的兼容 S3 对象存储容器夹具，首次调用时懒启动。
 func SharedS3(t testing.TB) *S3Fixture {
 	t.Helper()
 	return sharedS3.get(t, func(ctx context.Context) (*S3Fixture, error) {
@@ -70,8 +68,8 @@ func SharedS3(t testing.TB) *S3Fixture {
 	})
 }
 
-// NewIsolatedBucket creates a unique S3 bucket for the test and deletes all of
-// its objects and the bucket itself on cleanup.
+// NewIsolatedBucket 为单个测试用例创建独立的 S3 存储桶，
+// 并在测试结束时先清空桶内全部对象再删除存储桶本身（S3 协议不允许直接删除非空桶）。
 func (f *S3Fixture) NewIsolatedBucket(t testing.TB) *IsolatedBucket {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -86,6 +84,7 @@ func (f *S3Fixture) NewIsolatedBucket(t testing.TB) *IsolatedBucket {
 		t.Fatalf("testkit: load aws config: %v", err)
 	}
 
+	// 本地兼容 S3 服务通常使用路径风格访问（http://host:port/bucket/key），因此需开启 UsePathStyle。
 	client := s3.NewFromConfig(awsCfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(f.Endpoint)
 		o.UsePathStyle = true

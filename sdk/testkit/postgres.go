@@ -19,17 +19,15 @@ const (
 	postgresAdminDB  = "postgres"
 )
 
-// PostgresFixture holds connection metadata for the process-shared PostgreSQL
-// 17 container.
+// PostgresFixture 保存进程内共享的 PostgreSQL 17 容器连接信息。
 type PostgresFixture struct {
 	Host     string
 	Port     string
 	AdminURL string
 }
 
-// IsolatedServiceDB describes a dedicated per-test PostgreSQL database and
-// schema provisioned with restricted migrator and runtime application roles
-// (both NOSUPERUSER and NOBYPASSRLS).
+// IsolatedServiceDB 描述为单个测试用例准备的隔离 PostgreSQL 数据库、业务 Schema，
+// 以及按生产同款最小权限模型创建的独立迁移账号和运行期应用账号（均无 SUPERUSER 与 BYPASSRLS）。
 type IsolatedServiceDB struct {
 	Database     string
 	Schema       string
@@ -42,8 +40,7 @@ type IsolatedServiceDB struct {
 
 var sharedPG sharedFixture[PostgresFixture]
 
-// SharedPostgres returns the process-shared PostgreSQL 17 container fixture,
-// starting it lazily on first use.
+// SharedPostgres 返回进程内共享的 PostgreSQL 17 容器夹具，首次调用时懒启动。
 func SharedPostgres(t testing.TB) *PostgresFixture {
 	t.Helper()
 	return sharedPG.get(t, func(ctx context.Context) (*PostgresFixture, error) {
@@ -55,6 +52,8 @@ func SharedPostgres(t testing.TB) *PostgresFixture {
 				"POSTGRES_PASSWORD": postgresAdminPwd,
 				"POSTGRES_DB":       postgresAdminDB,
 			},
+			// PostgreSQL 官方镜像首次初始化时会启动一次临时实例再重启正式实例，
+			// 因此等待 "ready to accept connections" 日志出现 2 次才能确认就绪。
 			WaitingFor: wait.ForAll(
 				wait.ForLog("database system is ready to accept connections").WithOccurrence(2),
 				wait.ForListeningPort("5432/tcp"),
@@ -77,12 +76,10 @@ type sqlStep struct {
 	sql  string
 }
 
-// NewIsolatedService creates an isolated database inside the shared PostgreSQL
-// container with the target service schema, extensions.ltree, and separate
-// restricted migrator and application login roles. All resources are dropped
-// automatically when the test finishes.
+// NewIsolatedService 在共享 PostgreSQL 容器内创建独立的测试数据库、目标服务 Schema、
+// extensions.ltree 扩展，以及分离的受限迁移角色和运行期应用角色；测试结束后通过 t.Cleanup 自动删库删角色。
 //
-// Keep the privilege model aligned with deploy/postgres/init/lib/provision-service.sql.
+// 维护注意：此处的权限模型须与 deploy/postgres/init/lib/provision-service.sql 保持一致。
 func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *IsolatedServiceDB {
 	t.Helper()
 	schema := sanitizeIdentifier(serviceName)
@@ -106,6 +103,7 @@ func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *
 	}
 	defer func() { _ = adminConn.Close(ctx) }()
 
+	// pgx.Identifier{...}.Sanitize() 负责安全转义 SQL 标识符（库名、Schema 名、角色名），防止拼装语法错误。
 	if _, err := adminConn.Exec(ctx, fmt.Sprintf("CREATE DATABASE %s", pgx.Identifier{dbName}.Sanitize())); err != nil {
 		t.Fatalf("testkit: create isolated database %s: %v", dbName, err)
 	}
@@ -117,6 +115,8 @@ func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *
 	}
 	defer func() { _ = dbConn.Close(ctx) }()
 
+	// 按顺序执行与生产一致的隔离授权步骤：收回 PUBLIC 权限 -> 安装 ltree 扩展 -> 创建受限双角色 ->
+	// 归属 Schema 给 migrator -> 通过 ALTER DEFAULT PRIVILEGES 让后续迁移建的表自动对 app 开放 DML（不含 DDL）。
 	steps := []sqlStep{
 		{name: "revoke public schema create", sql: "REVOKE CREATE ON SCHEMA public FROM PUBLIC"},
 		{name: "revoke database public", sql: fmt.Sprintf("REVOKE ALL ON DATABASE %s FROM PUBLIC", pgx.Identifier{dbName}.Sanitize())},
@@ -216,6 +216,7 @@ func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *
 		}
 	}
 
+	// 测试结束时强制断开目标库上残留连接，然后删除临时数据库与两个角色，避免污染共享容器。
 	t.Cleanup(func() {
 		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cleanCancel()

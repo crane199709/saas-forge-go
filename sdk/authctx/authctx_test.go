@@ -1,3 +1,5 @@
+// Package authctx_test 使用外部测试包（包名带 _test 后缀），
+// 仅通过导出的公开 API 对 authctx 进行黑盒测试。
 package authctx_test
 
 import (
@@ -7,6 +9,8 @@ import (
 	"github.com/crane199709/saas-forge-go/sdk/authctx"
 )
 
+// TestPrincipalAndActiveTenantContext 验证租户域 Principal 存入 context 后，
+// 能正确读取认证主体、当前租户（Active Tenant）与审计操作人（优先取 MembershipID）。
 func TestPrincipalAndActiveTenantContext(t *testing.T) {
 	ctx := context.Background()
 
@@ -41,6 +45,8 @@ func TestPrincipalAndActiveTenantContext(t *testing.T) {
 	}
 }
 
+// TestPlatformPrincipalDoesNotLeakActiveTenant 验证即使 Platform Realm 主体中误填了
+// ActiveTenantID，ActiveTenantFrom 也必须忽略它，防止平台域越权关联租户上下文。
 func TestPlatformPrincipalDoesNotLeakActiveTenant(t *testing.T) {
 	ctx := authctx.WithPrincipal(context.Background(), authctx.Principal{
 		Realm:          authctx.RealmPlatform,
@@ -58,6 +64,8 @@ func TestPlatformPrincipalDoesNotLeakActiveTenant(t *testing.T) {
 	}
 }
 
+// TestExplicitActiveTenantAndActorForBackgroundTasks 验证后台任务/系统开通流程在没有
+// Principal 时，可以通过显式绑定 Active Tenant 与 ActorID 驱动下游数据库和审计逻辑。
 func TestExplicitActiveTenantAndActorForBackgroundTasks(t *testing.T) {
 	ctx := authctx.WithActiveTenant(context.Background(), "01950000-0000-7000-8000-000000000002")
 	ctx = authctx.WithActorID(ctx, "system:provisioning")

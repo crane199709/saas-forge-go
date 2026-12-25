@@ -17,13 +17,13 @@ import (
 )
 
 const (
-	// ProblemContentType is the RFC 9457 Problem Details media type.
+	// ProblemContentType 是 RFC 9457 Problem Details 标准响应媒体类型。
 	ProblemContentType = "application/problem+json; charset=utf-8"
 
-	// DefaultLocale is the fallback language for localized user_tip lookup.
+	// DefaultLocale 是查询国际化 user_tip 时的兜底语言。
 	DefaultLocale = "zh-CN"
 
-	// Standard platform Error Codes (<domain>.<reason>).
+	// 平台预置的标准错误码（Error Code），遵循「<领域>.<原因>」点分命名规范。
 	CodeSystemError         = "system.error"
 	CodeSystemInternal      = "system.internal_error"
 	CodeRequestBadRequest   = "request.bad_request"
@@ -41,17 +41,16 @@ const (
 	CodeRateLimitExceeded   = "rate_limit.exceeded"
 )
 
-// FieldError describes a single field-level validation failure in RFC 9457
-// Problem Details responses.
+// FieldError 描述 RFC 9457 Problem Details 响应中的单字段参数校验错误。
 type FieldError struct {
 	Field   string `json:"field" doc:"Input field name that failed validation"`
 	Code    string `json:"code" doc:"Dot-separated field error code"`
 	UserTip string `json:"user_tip,omitempty" doc:"Localized user-facing validation message"`
 }
 
-// ProblemDetails implements the extended RFC 9457 error contract defined in
-// ADR-0005. It also implements huma.StatusError and huma.ContentTypeFilter so
-// huma generates the matching OpenAPI 3.1 schema and emits application/problem+json.
+// ProblemDetails 实现 ADR-0005 定义的扩展 RFC 9457 错误响应契约。
+// 同时通过实现 Error()、GetStatus() 与 ContentType() 三个方法，满足标准 error、huma.StatusError
+// 和 huma.ContentTypeFilter 接口，使 huma 能自动生成对应的 OpenAPI 3.1 Schema 并以 application/problem+json 输出。
 type ProblemDetails struct {
 	Type     string       `json:"type,omitempty" doc:"URI reference identifying the problem type"`
 	Title    string       `json:"title,omitempty" doc:"Short human-readable summary of the problem"`
@@ -64,7 +63,7 @@ type ProblemDetails struct {
 	Errors   []FieldError `json:"errors,omitempty" doc:"Per-field validation error details"`
 }
 
-// Error implements the error interface.
+// Error 实现 Go 内置 error 接口。
 func (p *ProblemDetails) Error() string {
 	if p.Detail != "" {
 		return p.Detail
@@ -72,7 +71,7 @@ func (p *ProblemDetails) Error() string {
 	return p.Code
 }
 
-// GetStatus implements huma.StatusError.
+// GetStatus 实现 huma.StatusError 接口，告知框架该错误对应的 HTTP 状态码。
 func (p *ProblemDetails) GetStatus() int {
 	if p.Status == 0 {
 		return http.StatusInternalServerError
@@ -80,7 +79,7 @@ func (p *ProblemDetails) GetStatus() int {
 	return p.Status
 }
 
-// ContentType implements huma.ContentTypeFilter so huma serves application/problem+json.
+// ContentType 实现 huma.ContentTypeFilter 接口，把默认的 application/json 替换为 application/problem+json。
 func (p *ProblemDetails) ContentType(ct string) string {
 	if ct == "application/json" || ct == "" {
 		return "application/problem+json"
@@ -88,22 +87,21 @@ func (p *ProblemDetails) ContentType(ct string) string {
 	return ct
 }
 
-// Error represents a structured domain or transport error returned by handlers
-// and middleware. It deliberately does NOT implement huma.StatusError so that
-// huma routes it through NewErrorWithContext, enriching it with request locale
-// (user_tip), trace_id, and instance before serializing ProblemDetails.
+// Error 表示业务 handler 或中间件返回的结构化领域/传输错误。
+// 关键设计：它刻意「不」实现 huma.StatusError 接口。
+// 这样 huma 捕获到 *rest.Error 时不会直接原样序列化，而是先交给 ensureHumaErrorBridge 注册的
+// NewErrorWithContext 钩子，结合请求的 Accept-Language、trace_id 和路径补充国际化 user_tip 后再输出 ProblemDetails。
 type Error struct {
-	Status      int
-	Code        string
-	Detail      string
-	Type        string
-	FieldErrors []FieldError
-	Headers     http.Header
-	Cause       error
+	Status      int          // HTTP 状态码（4xx/5xx）
+	Code        string       // 点分错误码（<领域>.<原因>）
+	Detail      string       // 面向开发者的排查说明（不会直接作为面向用户的 user_tip 暴露）
+	Type        string       // 可选的 RFC 9457 type URI
+	FieldErrors []FieldError // 字段级校验失败明细
+	Headers     http.Header  // 需要附加到错误响应上的额外响应头（如 Retry-After）
+	Cause       error        // 底层原始错误（仅供服务端内部错误链排查，不对外序列化）
 }
 
-// NewError constructs a structured domain error with an HTTP status, a
-// dot-separated Error Code (<domain>.<reason>), and a developer-facing detail.
+// NewError 构造一个结构化业务错误，指定 HTTP 状态码、点分错误码（<领域>.<原因>）与开发者说明。
 func NewError(status int, code, detail string) *Error {
 	if status < 400 || status > 599 {
 		status = http.StatusInternalServerError
@@ -118,19 +116,19 @@ func NewError(status int, code, detail string) *Error {
 	}
 }
 
-// WithFieldErrors attaches field-level validation errors to e.
+// WithFieldErrors 向错误对象追加字段级校验错误列表（链式调用）。
 func (e *Error) WithFieldErrors(fields ...FieldError) *Error {
 	e.FieldErrors = append(e.FieldErrors, fields...)
 	return e
 }
 
-// WithCause attaches the underlying error cause for internal inspection.
+// WithCause 关联底层原始错误，便于通过 errors.Is / errors.As 排查根因（链式调用）。
 func (e *Error) WithCause(cause error) *Error {
 	e.Cause = cause
 	return e
 }
 
-// WithRetryAfter sets the Retry-After response header in seconds.
+// WithRetryAfter 为错误响应设置 Retry-After 响应头（单位：秒，常用于 429 限流场景）。
 func (e *Error) WithRetryAfter(seconds int) *Error {
 	if seconds < 0 {
 		seconds = 0
@@ -142,7 +140,7 @@ func (e *Error) WithRetryAfter(seconds int) *Error {
 	return e
 }
 
-// Error implements the error interface.
+// Error 实现 Go 内置 error 接口。
 func (e *Error) Error() string {
 	if e.Detail != "" {
 		return fmt.Sprintf("%s: %s", e.Code, e.Detail)
@@ -150,26 +148,24 @@ func (e *Error) Error() string {
 	return e.Code
 }
 
-// Unwrap exposes the underlying cause for errors.Is / errors.As.
+// Unwrap 暴露底层错误 Cause，使标准库 errors.Is 与 errors.As 能够沿着错误链向下匹配。
 func (e *Error) Unwrap() error {
 	return e.Cause
 }
 
-// GetHeaders implements huma.HeadersError so huma copies headers such as
-// Retry-After onto the error response.
+// GetHeaders 实现 huma.HeadersError 接口，使 huma 在写出错误响应时自动拷贝 Retry-After 等自定义响应头。
 func (e *Error) GetHeaders() http.Header {
 	return e.Headers
 }
 
-// Catalog stores localized user_tip messages keyed by dot-separated Error Code
-// and BCP-47 language tag.
+// Catalog 维护「点分错误码 -> 语言标签 -> 用户可读提示文案（user_tip）」的线程安全词典。
 type Catalog struct {
 	mu       sync.RWMutex
 	messages map[string]map[string]string
 	fallback map[string]string
 }
 
-// NewCatalog creates an empty Catalog with default generic fallback messages.
+// NewCatalog 创建一个空的错误码词典，并预置通用的中英文安全兜底文案。
 func NewCatalog() *Catalog {
 	return &Catalog{
 		messages: make(map[string]map[string]string),
@@ -180,7 +176,7 @@ func NewCatalog() *Catalog {
 	}
 }
 
-// Register adds or updates localized tips for a dot-separated Error Code.
+// Register 为指定的点分错误码新增或更新多语言提示文案。
 func (c *Catalog) Register(code string, tips map[string]string) {
 	code = strings.TrimSpace(code)
 	if code == "" || len(tips) == 0 {
@@ -200,8 +196,8 @@ func (c *Catalog) Register(code string, tips map[string]string) {
 	}
 }
 
-// Clone returns an independent deep copy of the catalog so services can extend
-// DefaultCatalog without mutating shared state.
+// Clone 返回当前词典的独立深拷贝。
+// 各业务服务应先调用 DefaultCatalog().Clone() 再注册自己的业务错误码，避免污染全局共享词典。
 func (c *Catalog) Clone() *Catalog {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
@@ -223,11 +219,11 @@ func (c *Catalog) Clone() *Catalog {
 	return cp
 }
 
-// Resolve looks up the localized user_tip for code using Accept-Language.
-// Resolution order:
-//  1. Preferred languages from Accept-Language (highest q first)
-//  2. DefaultLocale ("zh-CN") for the given code
-//  3. Generic safe fallback tip in the preferred supported language (defaulting to zh-CN)
+// Resolve 根据请求头 Accept-Language 为错误码查找最匹配的本地化 user_tip。
+// 查找回退顺序：
+//  1. 按 Accept-Language 中的权重 q 从高到低依次查找该错误码对应的文案；
+//  2. 回退到该错误码的默认语言（zh-CN）；
+//  3. 若错误码未注册，按请求偏好语言返回通用安全兜底文案（最终回退至 zh-CN），绝不泄露内部错误细节。
 func (c *Catalog) Resolve(code, acceptLanguage string) string {
 	prefs := parseAcceptLanguage(acceptLanguage)
 
@@ -253,13 +249,14 @@ func (c *Catalog) Resolve(code, acceptLanguage string) string {
 	return c.fallback[DefaultLocale]
 }
 
+// 使用 sync.Once 懒加载全局默认词典单例，既线程安全又避免在 init() 中做重初始化。
 var (
 	defaultCatalogOnce sync.Once
 	defaultCatalogInst *Catalog
 )
 
-// DefaultCatalog returns the built-in platform Error Code catalog with zh-CN
-// and en messages. Call Clone() before registering service-specific codes.
+// DefaultCatalog 返回平台内置的标准错误码词典（含 zh-CN 与 en 文案）。
+// 如需扩展业务服务专属错误码，请先调用 Clone()。
 func DefaultCatalog() *Catalog {
 	defaultCatalogOnce.Do(func() {
 		c := NewCatalog()
@@ -330,8 +327,7 @@ func DefaultCatalog() *Catalog {
 
 type catalogCtxKey struct{}
 
-// WithCatalog attaches a Catalog to ctx so huma error conversion and
-// middleware helpers resolve service-specific Error Codes.
+// WithCatalog 将服务级 Catalog 绑定到 ctx，使 huma 错误桥接和中间件能够解析该服务的自定义错误码。
 func WithCatalog(ctx context.Context, c *Catalog) context.Context {
 	if c == nil {
 		return ctx
@@ -339,7 +335,7 @@ func WithCatalog(ctx context.Context, c *Catalog) context.Context {
 	return context.WithValue(ctx, catalogCtxKey{}, c)
 }
 
-// CatalogFrom returns the Catalog stored in ctx or DefaultCatalog().
+// CatalogFrom 从 ctx 提取错误码词典；若未绑定则回退到 DefaultCatalog()。
 func CatalogFrom(ctx context.Context) *Catalog {
 	if ctx != nil {
 		if c, ok := ctx.Value(catalogCtxKey{}).(*Catalog); ok && c != nil {
@@ -349,8 +345,8 @@ func CatalogFrom(ctx context.Context) *Catalog {
 	return DefaultCatalog()
 }
 
-// WriteProblem writes an extended RFC 9457 Problem Details response directly
-// from net/http middleware or chi handlers (outside huma operations).
+// WriteProblem 在普通 net/http 中间件或原生 chi handler（非 huma 注册的操作）中直接输出
+// 扩展 RFC 9457 Problem Details 响应，并自动补齐自定义响应头、X-Trace-Id 与 Content-Type。
 func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err error) {
 	acceptLang := ""
 	instance := ""
@@ -366,6 +362,7 @@ func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err 
 		catalog = CatalogFrom(ctx)
 	}
 
+	// 若错误实现了 huma.HeadersError（如 *rest.Error 携带 Retry-After），将其响应头复制到 HTTP 响应中。
 	var headers http.Header
 	if he, ok := errors.AsType[huma.HeadersError](err); ok {
 		headers = he.GetHeaders()
@@ -385,6 +382,10 @@ func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err 
 	_ = json.NewEncoder(w).Encode(problem)
 }
 
+// buildProblem 是核心错误转换函数，按优先级依次识别：
+// 1. 已构造好的 *ProblemDetails（补全缺失的 trace_id、user_tip 等元数据）；
+// 2. 业务层返回的 *rest.Error（转换为对应状态码与国际化 user_tip）；
+// 3. 普通错误或 huma 参数校验错误（提取字段级 ErrorDetailer 列表并映射默认错误码）。
 func buildProblem(
 	ctx context.Context,
 	catalog *Catalog,
@@ -398,7 +399,7 @@ func buildProblem(
 	}
 	traceID := telemetry.TraceIDFromContext(ctx)
 
-	// Preserve pre-built *ProblemDetails when passed directly to WriteProblem.
+	// 若调用方直接传入了预构造的 *ProblemDetails，复制一份并补全未填写的字段，避免修改入参指针。
 	for _, err := range errs {
 		var existing *ProblemDetails
 		if errors.As(err, &existing) && existing != nil {
@@ -429,7 +430,7 @@ func buildProblem(
 		}
 	}
 
-	// Unwrap structured *rest.Error if present.
+	// 若错误链中包含结构化的 *rest.Error，提取其业务状态码、错误码与字段明细。
 	for _, err := range errs {
 		var re *Error
 		if errors.As(err, &re) {
@@ -471,6 +472,7 @@ func buildProblem(
 	}
 }
 
+// localizeFieldErrors 为每条字段校验错误补全默认错误码与国际化提示文案。
 func localizeFieldErrors(in []FieldError, catalog *Catalog, acceptLang string) []FieldError {
 	if len(in) == 0 {
 		return nil
@@ -488,6 +490,7 @@ func localizeFieldErrors(in []FieldError, catalog *Catalog, acceptLang string) [
 	return out
 }
 
+// extractHumaFieldErrors 从 huma 校验产生的错误切片中提取所有实现了 huma.ErrorDetailer 的字段错误。
 func extractHumaFieldErrors(errs []error, catalog *Catalog, acceptLang string) []FieldError {
 	var fields []FieldError
 	for _, err := range errs {
@@ -514,6 +517,7 @@ func extractHumaFieldErrors(errs []error, catalog *Catalog, acceptLang string) [
 	return fields
 }
 
+// cleanHumaLocation 去除 huma 校验位置中的请求来源前缀（如 "body.email" -> "email"），方便前端直接高亮表单字段。
 func cleanHumaLocation(loc string) string {
 	loc = strings.TrimSpace(loc)
 	for _, prefix := range []string{"body.", "query.", "path.", "header."} {
@@ -524,6 +528,7 @@ func cleanHumaLocation(loc string) string {
 	return loc
 }
 
+// defaultCodeForStatus 在未显式指定业务错误码时，根据 HTTP 状态码映射到平台标准错误码。
 func defaultCodeForStatus(status int) string {
 	switch status {
 	case http.StatusBadRequest:
@@ -558,6 +563,8 @@ type langPref struct {
 	order int
 }
 
+// parseAcceptLanguage 解析 HTTP Accept-Language 请求头（如 "en-US,en;q=0.9,zh-CN;q=0.8"），
+// 过滤非法权重（如 NaN/Inf/<=0）与通配符，并按权重 q 降序（权重相同时保持原先后顺序）返回语言标签列表。
 func parseAcceptLanguage(header string) []string {
 	if strings.TrimSpace(header) == "" {
 		return nil
@@ -601,6 +608,7 @@ func parseAcceptLanguage(header string) []string {
 	return out
 }
 
+// lookupLocale 在语言映射表中查找文案：先尝试完整匹配（如 zh-tw），再回退到主语言前缀（如 zh）。
 func lookupLocale(m map[string]string, rawTag string) (string, bool) {
 	if norm := normalizeLocaleKey(rawTag); norm != "" {
 		if tip, ok := m[norm]; ok {
@@ -615,8 +623,8 @@ func lookupLocale(m map[string]string, rawTag string) (string, bool) {
 	return "", false
 }
 
-// normalizeLocaleKey maps BCP-47 tags to a single canonical key so Register
-// and Accept-Language lookup always match case-insensitively.
+// normalizeLocaleKey 将各种大小写或下划线写法的 BCP-47 语言标签统一映射为规范键，
+// 确保 Register 写入与 Accept-Language 查找始终大小写无关且简体中文/英语变体能正确归并。
 func normalizeLocaleKey(tag string) string {
 	lower := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(tag, "_", "-")))
 	if lower == "" {

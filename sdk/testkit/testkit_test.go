@@ -15,13 +15,18 @@ import (
 	"github.com/crane199709/saas-forge-go/sdk/testkit"
 )
 
+// TestMain 是 Go 测试包的全局入口函数：m.Run() 运行完本包所有测试后，
+// 统一调用 testkit.CleanupAll() 销毁共享容器，再以原退出码结束进程。
 func TestMain(m *testing.M) {
 	code := m.Run()
 	testkit.CleanupAll()
 	os.Exit(code)
 }
 
+// TestSharedPostgresIsolationAndRestrictedRoles 验证 PostgreSQL 共享容器复用、独立建库隔离，
+// 以及迁移账号/应用账号的最小权限边界（均无 SUPERUSER/BYPASSRLS，应用账号仅可 DML 不可 DDL）。
 func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
+	// t.Parallel() 允许该用例与同包其他并行测试同时执行，缩短集成测试总耗时。
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -38,7 +43,7 @@ func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
 		t.Fatalf("expected isolated databases for distinct calls, both got %s", svcA.Database)
 	}
 
-	// Verify both migrator and app roles are non-superuser and NOBYPASSRLS.
+	// 校验迁移角色与应用角色均为非超级用户且不具备绕过 RLS 的权限（NOBYPASSRLS）。
 	adminConn, err := pgx.Connect(ctx, svcA.AdminURL)
 	if err != nil {
 		t.Fatalf("connect admin: %v", err)
@@ -60,7 +65,7 @@ func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
 		}
 	}
 
-	// Migrator can create tables using extensions.ltree inside its own schema.
+	// 迁移角色可以在自己的 Schema 内使用 extensions.ltree 类型建表。
 	migConn, err := pgx.Connect(ctx, svcA.MigratorURL)
 	if err != nil {
 		t.Fatalf("connect migrator: %v", err)
@@ -77,7 +82,7 @@ func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
 		t.Fatalf("migrator create table with ltree: %v", err)
 	}
 
-	// App role can perform DML but cannot execute DDL.
+	// 运行期应用角色可以执行 INSERT/SELECT 等 DML，但禁止执行 CREATE TABLE 等 DDL。
 	appConnA, err := pgx.Connect(ctx, svcA.AppURL)
 	if err != nil {
 		t.Fatalf("connect app A: %v", err)
@@ -98,7 +103,7 @@ func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
 		t.Fatalf("expected app role DDL to fail, but it succeeded")
 	}
 
-	// Isolated service B cannot see service A's table.
+	// 隔离库 B 无法看到隔离库 A 创建的表。
 	appConnB, err := pgx.Connect(ctx, svcB.AppURL)
 	if err != nil {
 		t.Fatalf("connect app B: %v", err)
@@ -111,6 +116,7 @@ func TestSharedPostgresIsolationAndRestrictedRoles(t *testing.T) {
 	}
 }
 
+// TestSharedRedisIsolation 验证 Redis 共享容器复用以及不同测试间基于独立键前缀的数据隔离。
 func TestSharedRedisIsolation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -145,6 +151,7 @@ func TestSharedRedisIsolation(t *testing.T) {
 	}
 }
 
+// TestSharedNATSJetStreamIsolation 验证 NATS JetStream 共享容器复用以及不同测试间的独立流/主题隔离。
 func TestSharedNATSJetStreamIsolation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -184,6 +191,7 @@ func TestSharedNATSJetStreamIsolation(t *testing.T) {
 	}
 }
 
+// TestSharedS3Isolation 验证兼容 S3 共享容器复用以及不同测试间的独立存储桶隔离。
 func TestSharedS3Isolation(t *testing.T) {
 	t.Parallel()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

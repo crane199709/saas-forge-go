@@ -1,0 +1,292 @@
+// Package main 实现仓库级静态守卫（repoguard），用于拦截 Go 编译器与通用 linter
+// 无法覆盖的仓库约定违规，由 `make check-guards` / `make lint` 与 `scripts/verify-baseline.sh` 统一执行。
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+)
+
+// violation 表示单条仓库门禁违规记录，包含文件、行号、规则名与可执行修复提示。
+type violation struct {
+	File    string
+	Line    int
+	Rule    string
+	Message string
+}
+
+func (v violation) String() string {
+	if v.Line > 0 {
+		return fmt.Sprintf("%s:%d: [%s] %s", v.File, v.Line, v.Rule, v.Message)
+	}
+	return fmt.Sprintf("%s: [%s] %s", v.File, v.Rule, v.Message)
+}
+
+func main() {
+	root := flag.String("root", ".", "待检查的仓库根目录")
+	flag.Parse()
+
+	if err := run(*root, time.Now(), os.Stdout, os.Stderr); err != nil {
+		os.Exit(1)
+	}
+}
+
+// run 执行全部已注册的仓库级守卫规则，并将结果输出到 stdout/stderr。
+func run(root string, now time.Time, stdout, stderr io.Writer) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 解析根目录失败: %v\n", err)
+		return err
+	}
+
+	var all []violation
+	vZh, err := checkZhComments(absRoot, now)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 执行 zh-comments 检查失败: %v\n", err)
+		return err
+	}
+	all = append(all, vZh...)
+
+	if len(all) > 0 {
+		sort.Slice(all, func(i, j int) bool {
+			if all[i].File != all[j].File {
+				return all[i].File < all[j].File
+			}
+			if all[i].Line != all[j].Line {
+				return all[i].Line < all[j].Line
+			}
+			return all[i].Rule < all[j].Rule
+		})
+		for _, v := range all {
+			_, _ = fmt.Fprintln(stderr, v.String())
+		}
+		_, _ = fmt.Fprintf(stderr, "repoguard: 共发现 %d 处违规，请按提示修复后再提交。\n", len(all))
+		return errors.New("repoguard violations found")
+	}
+
+	_, _ = fmt.Fprintln(stdout, "repoguard: 所有仓库门禁检查通过。")
+	return nil
+}
+
+// 匹配标准 Go 生成文件头（如 sqlc/protobuf 产物）。
+var generatedHeaderRe = regexp.MustCompile(`^// Code generated .* DO NOT EDIT\.$`)
+
+// 匹配行级豁免声明，必须同时提供原因、有效期（YYYY-MM-DD）与审批人。
+var allowDirectiveRe = regexp.MustCompile(
+	`^//\s*repoguard:allow\s+([a-z0-9-]+)\s+reason="([^"]+)"\s+expires="(\d{4}-\d{2}-\d{2})"\s+approved="([^"]+)"\s*$`,
+)
+
+// checkZhComments 遍历仓库内所有手写 Go 源码文件，拦截不含任何中文字符的纯英文注释块。
+func checkZhComments(root string, now time.Time) ([]violation, error) {
+	var violations []violation
+	fset := token.NewFileSet()
+
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
+			return nil
+		}
+
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			rel = path
+		}
+		rel = filepath.ToSlash(rel)
+
+		f, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if err != nil {
+			return fmt.Errorf("解析 %s 失败: %w", rel, err)
+		}
+		if isGeneratedFile(f) {
+			return nil
+		}
+
+		for _, cg := range f.Comments {
+			if v, ok := inspectCommentGroup(fset, rel, cg, now); ok {
+				violations = append(violations, v)
+			}
+		}
+		return nil
+	})
+	return violations, err
+}
+
+func shouldSkipDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", "vendor", "dist", ".scratch":
+		return true
+	default:
+		return false
+	}
+}
+
+// isGeneratedFile 按 Go 官方约定检查 package 声明之前是否存在 "Code generated ... DO NOT EDIT." 注释。
+func isGeneratedFile(f *ast.File) bool {
+	for _, cg := range f.Comments {
+		if cg.Pos() > f.Package {
+			break
+		}
+		for _, c := range cg.List {
+			if generatedHeaderRe.MatchString(strings.TrimSpace(c.Text)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// inspectCommentGroup 检查单个注释块是否包含纯英文注释，或存在格式不合法/已过期的豁免指令。
+func inspectCommentGroup(fset *token.FileSet, rel string, cg *ast.CommentGroup, now time.Time) (violation, bool) {
+	var bodyLines []string
+	allowed := false
+
+	for _, c := range cg.List {
+		text := strings.TrimSpace(c.Text)
+		if strings.HasPrefix(text, "//") && strings.Contains(text, "repoguard:allow") {
+			ok, v := validateAllowDirective(fset, rel, c, "zh-comments", now)
+			if v != nil {
+				return *v, true
+			}
+			if ok {
+				allowed = true
+			}
+			continue
+		}
+		if isGoToolDirective(text) {
+			continue
+		}
+		bodyLines = append(bodyLines, stripCommentMarkers(text))
+	}
+
+	if allowed || len(bodyLines) == 0 {
+		return violation{}, false
+	}
+
+	joined := strings.TrimSpace(strings.Join(bodyLines, "\n"))
+	if joined == "" {
+		return violation{}, false
+	}
+	if hasASCIILetter(joined) && !hasHanRune(joined) {
+		preview := strings.TrimSpace(bodyLines[0])
+		if len(preview) > 72 {
+			preview = preview[:72] + "..."
+		}
+		return violation{
+			File: rel,
+			Line: fset.Position(cg.Pos()).Line,
+			Rule: "zh-comments",
+			Message: fmt.Sprintf(
+				`检测到纯英文注释 %q；本仓手写 Go 注释须使用中文并在关键代码处补充说明（见 AGENTS.md）。若确需临时豁免，请在同注释块追加：// repoguard:allow zh-comments reason="<原因>" expires="YYYY-MM-DD" approved="<审批人>"`,
+				preview,
+			),
+		}, true
+	}
+	return violation{}, false
+}
+
+// validateAllowDirective 校验行级豁免注释是否包含完整的 reason、未过期的 expires 与 approved。
+func validateAllowDirective(fset *token.FileSet, rel string, c *ast.Comment, rule string, now time.Time) (bool, *violation) {
+	line := fset.Position(c.Pos()).Line
+	m := allowDirectiveRe.FindStringSubmatch(strings.TrimSpace(c.Text))
+	if m == nil {
+		return false, &violation{
+			File:    rel,
+			Line:    line,
+			Rule:    rule,
+			Message: `repoguard:allow 格式错误，必须包含 reason="..." expires="YYYY-MM-DD" approved="..." 三项要素`,
+		}
+	}
+	if m[1] != rule {
+		return false, nil
+	}
+	exp, err := time.Parse("2006-01-02", m[3])
+	if err != nil {
+		return false, &violation{
+			File:    rel,
+			Line:    line,
+			Rule:    rule,
+			Message: fmt.Sprintf("repoguard:allow 过期日期 %q 格式非法，须为 YYYY-MM-DD", m[3]),
+		}
+	}
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	if today.After(exp) {
+		return false, &violation{
+			File:    rel,
+			Line:    line,
+			Rule:    rule,
+			Message: fmt.Sprintf("repoguard:allow 豁免已于 %s 过期，请修复违规或重新评估", m[3]),
+		}
+	}
+	return true, nil
+}
+
+// isGoToolDirective 判断单行注释是否为 Go 编译器、静态分析工具或代码生成工具专用指令。
+func isGoToolDirective(text string) bool {
+	for _, prefix := range []string{
+		"//go:",
+		"//nolint",
+		"// nolint",
+		"//+build",
+		"// +build",
+		"//line ",
+		"//export ",
+		"//extern ",
+	} {
+		if strings.HasPrefix(text, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stripCommentMarkers(text string) string {
+	switch {
+	case strings.HasPrefix(text, "//"):
+		return strings.TrimSpace(strings.TrimPrefix(text, "//"))
+	case strings.HasPrefix(text, "/*"):
+		s := strings.TrimPrefix(text, "/*")
+		s = strings.TrimSuffix(s, "*/")
+		return strings.TrimSpace(s)
+	default:
+		return strings.TrimSpace(text)
+	}
+}
+
+func hasASCIILetter(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
+}
+
+func hasHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}

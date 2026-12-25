@@ -15,13 +15,14 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+// 以下结构体演示 huma 声明式 REST 接口的请求/响应定义方式（禁止复用数据库模型）。
 type sampleItem struct {
 	ID          string `json:"id"`
 	DisplayName string `json:"display_name"`
 }
 
 type listItemsInput struct {
-	rest.PageQuery
+	rest.PageQuery // 匿名嵌入标准分页参数，自动绑定 ?page=&page_size=
 }
 
 type listItemsOutput struct {
@@ -43,9 +44,11 @@ type deleteItemInput struct {
 	ID string `path:"id"`
 }
 
+// newTestServer 构建用于测试的 chi + huma 路由，注册列表、创建（含多种错误分支）与删除接口。
 func newTestServer(t *testing.T) (*chi.Mux, *rest.API) {
 	t.Helper()
 
+	// 先 Clone 默认词典再注册业务错误码，避免污染全局 DefaultCatalog。
 	catalog := rest.DefaultCatalog().Clone()
 	catalog.Register("demo.item_exists", map[string]string{
 		"zh-CN": "该条目名称已存在",
@@ -75,9 +78,9 @@ func newTestServer(t *testing.T) (*chi.Mux, *rest.API) {
 	})
 
 	huma.Register(api.Huma(), huma.Operation{
-		OperationID: "create-item",
-		Method:      http.MethodPost,
-		Path:        "/demo/v1/items",
+		OperationID:   "create-item",
+		Method:        http.MethodPost,
+		Path:          "/demo/v1/items",
 		DefaultStatus: http.StatusCreated,
 	}, func(_ context.Context, in *createItemInput) (*createItemOutput, error) {
 		switch in.Body.DisplayName {
@@ -105,10 +108,12 @@ func newTestServer(t *testing.T) (*chi.Mux, *rest.API) {
 	return router, api
 }
 
+// TestREST_ListPaginationAndDirectResourceJSONAnd204 验证正常响应契约：
+// 列表直接返回 {items, page}（无外层信封、无 $schema 噪声），删除返回 204，且全部携带 X-Trace-Id。
 func TestREST_ListPaginationAndDirectResourceJSONAnd204(t *testing.T) {
 	router, _ := newTestServer(t)
 
-	// 1. List returns {items, page: {number, size, total, has_more}} directly without envelope.
+	// 1. 列表接口直接返回 {items, page: {number, size, total, has_more}}，不包裹额外信封。
 	req := httptest.NewRequest(http.MethodGet, "/demo/v1/items?page=1&page_size=10", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -138,7 +143,7 @@ func TestREST_ListPaginationAndDirectResourceJSONAnd204(t *testing.T) {
 		t.Errorf("unexpected page metadata: %#v", pageObj)
 	}
 
-	// 2. Delete returns 204 No Content with X-Trace-Id.
+	// 2. 删除接口返回 204 No Content，且响应头仍须携带 X-Trace-Id。
 	delReq := httptest.NewRequest(http.MethodDelete, "/demo/v1/items/1", nil)
 	delRec := httptest.NewRecorder()
 	router.ServeHTTP(delRec, delReq)
@@ -151,17 +156,19 @@ func TestREST_ListPaginationAndDirectResourceJSONAnd204(t *testing.T) {
 	}
 }
 
+// TestREST_ProblemDetailsAndI18nFallback 使用 Go 常见的「表驱动测试（Table-Driven Tests）」
+// 验证不同 Accept-Language 下的错误文案匹配、缺语言回退与未注册错误码的安全兜底。
 func TestREST_ProblemDetailsAndI18nFallback(t *testing.T) {
 	router, _ := newTestServer(t)
 
 	cases := []struct {
-		name           string
-		body           string
-		acceptLang     string
-		wantStatus     int
-		wantCode       string
-		wantUserTip    string
-		forbidInTip    string
+		name        string
+		body        string
+		acceptLang  string
+		wantStatus  int
+		wantCode    string
+		wantUserTip string
+		forbidInTip string
 	}{
 		{
 			name:        "English registered tip",
@@ -236,6 +243,8 @@ func TestREST_ProblemDetailsAndI18nFallback(t *testing.T) {
 	}
 }
 
+// TestREST_ValidationErrorsMapToProblemFieldErrors 验证 huma 请求体字段校验失败时，
+// 会自动映射为 422 Problem Details 并在 errors 数组中列出具体字段名。
 func TestREST_ValidationErrorsMapToProblemFieldErrors(t *testing.T) {
 	router, _ := newTestServer(t)
 
@@ -277,6 +286,7 @@ func TestREST_ValidationErrorsMapToProblemFieldErrors(t *testing.T) {
 	}
 }
 
+// TestREST_ExportsStandardOpenAPI31Spec 验证 OpenAPI 3.1 规范导出、在线 /openapi.json 端点与 404 Problem Details 响应。
 func TestREST_ExportsStandardOpenAPI31Spec(t *testing.T) {
 	router, api := newTestServer(t)
 
@@ -297,7 +307,7 @@ func TestREST_ExportsStandardOpenAPI31Spec(t *testing.T) {
 		t.Errorf("expected /demo/v1/items in OpenAPI paths, got %#v", doc["paths"])
 	}
 
-	// Also verify live /openapi.json endpoint is served with X-Trace-Id.
+	// 同时验证在线 /openapi.json 端点能正常提供文档。
 	req := httptest.NewRequest(http.MethodGet, "/openapi.json", nil)
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
@@ -305,7 +315,7 @@ func TestREST_ExportsStandardOpenAPI31Spec(t *testing.T) {
 		t.Fatalf("GET /openapi.json status = %d, want 200", rec.Code)
 	}
 
-	// Verify unknown routes return RFC 9457 Problem Details + X-Trace-Id.
+	// 验证未匹配到的未知路由会返回标准 404 RFC 9457 Problem Details 并携带 X-Trace-Id。
 	notFoundReq := httptest.NewRequest(http.MethodGet, "/demo/v1/does-not-exist", nil)
 	notFoundReq.Header.Set("Accept-Language", "en")
 	notFoundRec := httptest.NewRecorder()
@@ -325,8 +335,12 @@ func TestREST_ExportsStandardOpenAPI31Spec(t *testing.T) {
 	}
 }
 
+// TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive 验证边界场景：
+// 1. WriteProblem 在 r/catalog 为 nil 时不 panic 并保留预构造的 *ProblemDetails；
+// 2. 自定义语言标签大小写不敏感匹配与非法 q=NaN 防护；
+// 3. Handler panic 会被安全恢复为 500 Problem Details 且不泄露 panic 原值。
 func TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive(t *testing.T) {
-	// 1. WriteProblem must not panic when r == nil && catalog == nil, and must preserve *ProblemDetails.
+	// 1. WriteProblem 在 r == nil 且 catalog == nil 时不应 panic，且应保留传入的 *ProblemDetails 字段。
 	recNil := httptest.NewRecorder()
 	rest.WriteProblem(recNil, nil, nil, &rest.ProblemDetails{
 		Status: http.StatusTeapot,
@@ -344,7 +358,7 @@ func TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive(t *t
 		t.Errorf("unexpected ProblemDetails: %+v", pNil)
 	}
 
-	// 2. Case-insensitive custom locale matching + q=NaN safety.
+	// 2. 大小写不敏感的自定义语言匹配，以及对非法权重 q=NaN 的容错处理。
 	cat := rest.DefaultCatalog().Clone()
 	cat.Register("demo.tw", map[string]string{
 		"zh-TW": "繁體中文提示",
@@ -354,7 +368,7 @@ func TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive(t *t
 		t.Errorf("Resolve(zh-tw) = %q, want 繁體中文提示", got)
 	}
 
-	// 3. Handler panic is converted to 500 application/problem+json with X-Trace-Id without leaking panic string.
+	// 3. Handler 内部发生 panic 时会被中间件转为 500 application/problem+json 且携带 X-Trace-Id，不泄露 panic 原文。
 	router := chi.NewRouter()
 	_ = rest.NewAPI(router, rest.APIConfig{
 		Title:       "Panic Test API",

@@ -18,20 +18,20 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// TraceIDHeader is the HTTP response header carrying the request trace ID on
-// every response, including 204 No Content and error responses.
+// TraceIDHeader 是所有 HTTP 响应（包括 204 No Content 与错误响应）必须携带的链路追踪响应头。
 const TraceIDHeader = "X-Trace-Id"
 
-// TraceConfig configures OpenTelemetry tracing initialization.
+// TraceConfig 配置 OpenTelemetry 链路追踪初始化参数。
 type TraceConfig struct {
-	ServiceName    string
-	ServiceVersion string
-	Exporter       sdktrace.SpanExporter
-	Sampler        sdktrace.Sampler
+	ServiceName    string                // 必填，上报到追踪后端的服务名称
+	ServiceVersion string                // 可选，服务版本号
+	Exporter       sdktrace.SpanExporter // 可选的 Span 导出器（生产接 OTLP，测试可接内存导出器）
+	Sampler        sdktrace.Sampler      // 可选的采样策略（默认 AlwaysSample 全采样）
 }
 
-// InitTracing initializes an OpenTelemetry TracerProvider, registers it as the
-// global provider, and installs W3C TraceContext + Baggage propagation.
+// InitTracing 初始化 OpenTelemetry TracerProvider，将其注册为全局默认 Provider，
+// 并安装 W3C TraceContext + Baggage 跨服务透传器。
+// 返回的 shutdown 函数应在进程优雅退出前调用，确保缓冲区内的 Span 刷写完毕。
 func InitTracing(ctx context.Context, cfg TraceConfig) (func(context.Context) error, *sdktrace.TracerProvider, error) {
 	serviceName := strings.TrimSpace(cfg.ServiceName)
 	if serviceName == "" {
@@ -69,6 +69,7 @@ func InitTracing(ctx context.Context, cfg TraceConfig) (func(context.Context) er
 	return tp.Shutdown, tp, nil
 }
 
+// defaultPropagator 构造标准的 W3C TraceContext（traceparent/tracestate）与 Baggage 组合透传器。
 func defaultPropagator() propagation.TextMapPropagator {
 	return propagation.NewCompositeTextMapPropagator(
 		propagation.TraceContext{},
@@ -76,10 +77,12 @@ func defaultPropagator() propagation.TextMapPropagator {
 	)
 }
 
+// fallbackTraceIDKey 在未初始化真实 OTel SDK（使用 noop TracerProvider）时，
+// 用于在 context.Context 中存放中间件随机生成的 32 位十六进制兜底 trace ID。
 type fallbackTraceIDKey struct{}
 
-// TraceIDFromContext returns the active 32-hex W3C trace ID from ctx, falling
-// back to a middleware-generated trace ID when no OTel SDK provider is active.
+// TraceIDFromContext 从 ctx 中提取当前活跃的 32 位十六进制 W3C trace ID；
+// 若当前没有活跃的 OTel Span，则回退读取中间件生成的兜底 trace ID。
 func TraceIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
@@ -93,7 +96,7 @@ func TraceIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// SpanIDFromContext returns the active 16-hex W3C span ID from ctx, if valid.
+// SpanIDFromContext 从 ctx 中提取当前活跃的 16 位十六进制 W3C span ID（若有效）。
 func SpanIDFromContext(ctx context.Context) string {
 	if ctx == nil {
 		return ""
@@ -104,8 +107,8 @@ func SpanIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-// InjectHTTPHeaders injects W3C traceparent/tracestate/baggage headers from ctx
-// into outbound HTTP headers.
+// InjectHTTPHeaders 将 ctx 中的链路追踪上下文写入出站 HTTP 请求头（traceparent/tracestate/baggage），
+// 供服务间调用（如 forge-gateway 转发到下游服务）延续同一条 Trace 链路。
 func InjectHTTPHeaders(ctx context.Context, h http.Header) {
 	if h == nil {
 		return
@@ -117,7 +120,7 @@ func InjectHTTPHeaders(ctx context.Context, h http.Header) {
 	prop.Inject(ctx, propagation.HeaderCarrier(h))
 }
 
-// HTTPMiddlewareOption customizes HTTPMiddleware behavior.
+// HTTPMiddlewareOption 使用函数式选项模式定制链路追踪中间件。
 type HTTPMiddlewareOption func(*httpMiddlewareOptions)
 
 type httpMiddlewareOptions struct {
@@ -125,7 +128,7 @@ type httpMiddlewareOptions struct {
 	propagator     propagation.TextMapPropagator
 }
 
-// WithTracerProvider binds an explicit TracerProvider instead of the global one.
+// WithTracerProvider 为中间件绑定显式的 TracerProvider，而不依赖全局单例。
 func WithTracerProvider(tp trace.TracerProvider) HTTPMiddlewareOption {
 	return func(o *httpMiddlewareOptions) {
 		if tp != nil {
@@ -134,7 +137,7 @@ func WithTracerProvider(tp trace.TracerProvider) HTTPMiddlewareOption {
 	}
 }
 
-// WithPropagator binds an explicit TextMapPropagator instead of the global one.
+// WithPropagator 为中间件绑定显式的 TextMapPropagator，而不依赖全局单例。
 func WithPropagator(p propagation.TextMapPropagator) HTTPMiddlewareOption {
 	return func(o *httpMiddlewareOptions) {
 		if p != nil {
@@ -143,9 +146,11 @@ func WithPropagator(p propagation.TextMapPropagator) HTTPMiddlewareOption {
 	}
 }
 
-// HTTPMiddleware extracts incoming W3C traceparent headers, starts an OTel
-// server span, guarantees X-Trace-Id is written to every response (including
-// 204 No Content), and propagates the trace context to downstream handlers.
+// HTTPMiddleware 提供 HTTP 入口链路追踪中间件：
+// 1. 解析入站请求头中的 W3C traceparent，延续上游链路；
+// 2. 开启服务端 OTel Span 并通过 defer 确保结束；
+// 3. 在调用下游 handler 之前就写入 X-Trace-Id 响应头，保证 204/错误/流式响应都不遗漏；
+// 4. 记录最终 HTTP 状态码，并在下游发生 5xx 或 panic 时将 Span 标记为 Error。
 func HTTPMiddleware(serviceName string, opts ...HTTPMiddlewareOption) func(http.Handler) http.Handler {
 	cfg := httpMiddlewareOptions{}
 	for _, opt := range opts {
@@ -160,7 +165,7 @@ func HTTPMiddleware(serviceName string, opts ...HTTPMiddlewareOption) func(http.
 			if prop == nil {
 				prop = otel.GetTextMapPropagator()
 			}
-			// Always fall back to W3C TraceContext even if InitTracing was not called.
+			// 即使调用方尚未执行 InitTracing，也强制回退到 W3C TraceContext 解析器，保证上游 traceparent 不丢失。
 			if len(prop.Fields()) == 0 {
 				prop = defaultPropagator()
 			}
@@ -188,11 +193,13 @@ func HTTPMiddleware(serviceName string, opts ...HTTPMiddlewareOption) func(http.
 				ctx = context.WithValue(ctx, fallbackTraceIDKey{}, traceID)
 			}
 
-			// Set X-Trace-Id before invoking downstream handlers so 204/error/streaming
-			// responses always emit the header.
+			// 必须在调用下游 handler 之前设置 X-Trace-Id，因为一旦下游调用了 WriteHeader/Write，
+			// HTTP 响应头就已发出，之后再修改 Header 不会生效。
 			w.Header().Set(TraceIDHeader, traceID)
 
 			srw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
+			// 使用 panicked 哨兵标志：若 next.ServeHTTP 正常返回则置为 false；
+			// 若中途发生 panic，defer 会在不吞掉 panic 的前提下先把 Span 标记为 500 错误。
 			panicked := true
 			defer func() {
 				if panicked {
@@ -211,16 +218,18 @@ func HTTPMiddleware(serviceName string, opts ...HTTPMiddlewareOption) func(http.
 	}
 }
 
+// generateTraceID 使用加密安全随机数生成符合 W3C 长度规范的 16 字节（32 位十六进制）trace ID。
 func generateTraceID() string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	return hex.EncodeToString(b[:])
 }
 
+// statusResponseWriter 包装标准 http.ResponseWriter，用于截获下游写入的 HTTP 状态码供 Span 上报。
 type statusResponseWriter struct {
-	http.ResponseWriter
-	status      int
-	wroteHeader bool
+	http.ResponseWriter // 匿名嵌入接口，自动转发未重写的方法（如 Header）
+	status              int
+	wroteHeader         bool
 }
 
 func (w *statusResponseWriter) WriteHeader(code int) {
@@ -238,6 +247,8 @@ func (w *statusResponseWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+// Unwrap 遵循 Go 1.20+ http.ResponseController 约定，暴露被包装的底层 ResponseWriter，
+// 确保 Flusher / Hijacker 等可选接口能力不会因为中间件包装而丢失。
 func (w *statusResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }

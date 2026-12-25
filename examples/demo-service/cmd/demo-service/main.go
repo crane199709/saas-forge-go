@@ -1,3 +1,4 @@
+// Package main 是 demo-service（基于 Forge SDK 构建的示例 Business Service）的可执行入口。
 package main
 
 import (

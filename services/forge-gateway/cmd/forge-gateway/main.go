@@ -1,3 +1,4 @@
+// Package main 是 forge-gateway（统一认证与反向代理网关）的可执行入口。
 package main
 
 import (

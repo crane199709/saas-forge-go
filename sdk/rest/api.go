@@ -14,8 +14,11 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+// installHumaErrorsOnce 确保全局替换 huma 错误构造器的逻辑在进程生命周期内只执行一次（并发安全）。
 var installHumaErrorsOnce sync.Once
 
+// ensureHumaErrorBridge 将 huma 的默认错误工厂桥接到 Forge 的 RFC 9457 Problem Details 构造器。
+// 这样无论是业务 handler 返回 *rest.Error，还是 huma 内置参数校验失败，都会统一输出带错误码、国际化 user_tip 与 trace_id 的响应。
 func ensureHumaErrorBridge() {
 	installHumaErrorsOnce.Do(func() {
 		huma.NewError = func(status int, msg string, errs ...error) huma.StatusError {
@@ -31,29 +34,32 @@ func ensureHumaErrorBridge() {
 	})
 }
 
-// APIConfig configures a chi + huma REST API instance.
+// APIConfig 配置 chi + huma REST API 实例的元信息、错误码词典、日志与链路追踪选项。
 type APIConfig struct {
-	Title          string
-	Version        string
-	ServiceName    string
-	OpenAPIPath    string
-	DocsPath       string
-	Catalog        *Catalog
-	Logger         *slog.Logger
-	TracerProvider trace.TracerProvider
-	DisableTracing bool
+	Title          string               // OpenAPI 文档标题
+	Version        string               // OpenAPI 文档版本号
+	ServiceName    string               // 上报给 OpenTelemetry 链路追踪的服务名
+	OpenAPIPath    string               // 自定义 OpenAPI JSON 暴露路径（留空使用 huma 默认 /openapi）
+	DocsPath       string               // 自定义交互文档路径（留空使用 huma 默认 /docs）
+	Catalog        *Catalog             // 服务级错误码国际化词典（留空使用 DefaultCatalog）
+	Logger         *slog.Logger         // 用于记录 panic 恢复等服务端异常日志
+	TracerProvider trace.TracerProvider // 可选的自定义 TracerProvider（测试时常传入内存导出器）
+	DisableTracing bool                 // 若外部已经挂载了 telemetry.HTTPMiddleware，可置为 true 避免重复包裹
 }
 
-// API wraps a huma.API bound to a chi.Router with Forge REST conventions,
-// tracing, and OpenAPI 3.1 export helpers.
+// API 封装绑定在 chi.Router 上的 huma.API，统一提供 Forge REST 约定、链路追踪与 OpenAPI 3.1 导出能力。
 type API struct {
 	huma    huma.API
 	router  chi.Router
 	catalog *Catalog
 }
 
-// NewAPI configures router with Forge telemetry, i18n Problem Details error
-// handling, and a huma OpenAPI 3.1 API without $schema response noise.
+// NewAPI 在 router 上按顺序挂载 Forge 基础中间件并初始化 huma OpenAPI 3.1 实例：
+// 1. 链路追踪中间件（保障 X-Trace-Id 响应头）；
+// 2. 错误码词典注入中间件；
+// 3. Panic 兜底恢复中间件（在追踪 span 内部捕获，安全返回 500 Problem Details）；
+// 4. 404 / 405 统一 Problem Details 处理器；
+// 5. 关闭 huma 默认的 $schema 链接注入，保持响应 JSON 干净。
 func NewAPI(router chi.Router, cfg APIConfig) *API {
 	ensureHumaErrorBridge()
 
@@ -88,12 +94,14 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 		})
 	})
 
-	// Recover from handler panics inside the tracing span and emit a safe
-	// RFC 9457 Problem Details response with X-Trace-Id instead of plain text.
+	// 在追踪 span 内捕获下游 handler 触发的 panic，避免进程崩溃或输出不安全的纯文本堆栈，
+	// 而是统一返回携带 X-Trace-Id 的 500 RFC 9457 Problem Details。
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			defer func() {
 				if rec := recover(); rec != nil {
+					// http.ErrAbortHandler 是 Go net/http 用来主动静默中断连接的哨兵 panic，
+					// 必须原样重新抛出，不能吞掉。
 					if rec == http.ErrAbortHandler {
 						panic(rec)
 					}
@@ -111,6 +119,7 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 		})
 	})
 
+	// 若传入的是顶层 *chi.Mux，则覆盖默认的纯文本 404/405 响应，统一改为 Problem Details 格式。
 	if mux, ok := router.(*chi.Mux); ok {
 		mux.NotFound(func(w http.ResponseWriter, r *http.Request) {
 			WriteProblem(w, r, catalog, NewError(http.StatusNotFound, CodeResourceNotFound, "route not found"))
@@ -121,7 +130,7 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 	}
 
 	humaCfg := huma.DefaultConfig(title, version)
-	// Strip the default $schema link transformer so response bodies remain clean REST JSON.
+	// 清空默认的 $schema 链接转换钩子，避免在每个响应体中额外注入 "$schema" 字段。
 	humaCfg.CreateHooks = nil
 	humaCfg.SchemasPath = ""
 	if cfg.OpenAPIPath != "" {
@@ -139,22 +148,22 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 	}
 }
 
-// Huma returns the underlying huma.API for registering typed operations.
+// Huma 返回底层的 huma.API，业务功能包可通过 huma.Register 注册强类型 HTTP 接口。
 func (a *API) Huma() huma.API {
 	return a.huma
 }
 
-// Catalog returns the Error Code i18n catalog attached to this API.
+// Catalog 返回当前 API 实例绑定的错误码国际化词典。
 func (a *API) Catalog() *Catalog {
 	return a.catalog
 }
 
-// OpenAPIJSON serializes the API's OpenAPI 3.1 specification as indented JSON.
+// OpenAPIJSON 将当前注册的全部接口导出为带缩进的 OpenAPI 3.1 JSON 规范（供前端 @crane199709/sdk 生成客户端）。
 func (a *API) OpenAPIJSON() ([]byte, error) {
 	return json.MarshalIndent(a.huma.OpenAPI(), "", "  ")
 }
 
-// OpenAPIYAML serializes the API's OpenAPI 3.1 specification as YAML.
+// OpenAPIYAML 将当前注册的全部接口导出为 OpenAPI 3.1 YAML 规范。
 func (a *API) OpenAPIYAML() ([]byte, error) {
 	return a.huma.OpenAPI().YAML()
 }

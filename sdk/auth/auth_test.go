@@ -23,23 +23,27 @@ import (
 	"github.com/lestrrat-go/jwx/v3/jwt"
 )
 
+// roundTripFunc 是函数适配器，用于把普通函数包装为 http.RoundTripper，
+// 从而在内存中拦截 HTTP 请求、无需真正监听网络端口即可模拟 JWKS 服务端。
 type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
+// testIssuer 模拟一个签发 RS256 JWT 并提供 JWKS 公钥集端点的认证中心，支持密钥轮换与请求计数。
 type testIssuer struct {
 	issuer  string
 	jwksURL string
 	mu      sync.RWMutex
 	priv    jwk.Key
 	pubSet  jwk.Set
-	hits    atomic.Int32
+	hits    atomic.Int32 // 原子计数器，安全统计 JWKS 被拉取的次数
 	client  *http.Client
 }
 
 func newTestIssuer(t *testing.T, issuer, kid string) *testIssuer {
+	// t.Helper() 标记当前函数为测试辅助函数，失败时 Go 测试日志会定位到调用方行号而非辅助函数内部。
 	t.Helper()
 	ti := &testIssuer{
 		issuer:  issuer,
@@ -67,6 +71,7 @@ func newTestIssuer(t *testing.T, issuer, kid string) *testIssuer {
 	return ti
 }
 
+// rotate 重新生成一对 RSA 密钥并更新 JWKS 公钥集，用来测试密钥轮换后的按需刷新。
 func (ti *testIssuer) rotate(t *testing.T, kid string) {
 	t.Helper()
 	rawKey, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -96,6 +101,7 @@ func (ti *testIssuer) rotate(t *testing.T, kid string) {
 	ti.mu.Unlock()
 }
 
+// sign 使用当前私钥签发一个带自定义声明和过期时间的 JWT 字符串。
 func (ti *testIssuer) sign(t *testing.T, claims map[string]any, exp time.Time) string {
 	t.Helper()
 	b := jwt.NewBuilder().
@@ -120,6 +126,8 @@ func (ti *testIssuer) sign(t *testing.T, claims map[string]any, exp time.Time) s
 	return string(signed)
 }
 
+// TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant 端到端覆盖 JWT 中间件的 8 个核心场景：
+// 缓存命中、密钥轮换刷新、双域隔离、缺失认证头、过期令牌、缺少 Active Tenant、篡改签名/非法签发者、缺失 exp 声明。
 func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing.T) {
 	tenantIss := newTestIssuer(t, "https://core.local/oauth2/tenant", "tenant-k1")
 	platformIss := newTestIssuer(t, "https://core.local/oauth2/platform", "platform-k1")
@@ -197,7 +205,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		"sid":                "sess-1",
 	}, time.Now().Add(5*time.Minute))
 
-	// 1. Two consecutive requests should hit JWKS only once (cached).
+	// 1. 连续两次正常请求应只拉取一次 JWKS（第二次命中本地缓存）。
 	for range 2 {
 		req := httptest.NewRequest(http.MethodGet, "/demo/v1/orders", nil)
 		req.Header.Set("Authorization", "Bearer "+tenantToken)
@@ -211,7 +219,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Errorf("JWKS fetch count = %d, want 1 (cached)", hits)
 	}
 
-	// 2. Rotate key on JWKS server; token signed with new kid triggers on-demand refresh and succeeds.
+	// 2. JWKS 服务端轮换密钥后，使用新 kid 签发的令牌应触发按需刷新并验签成功。
 	tenantIss.rotate(t, "tenant-k2")
 	rotatedToken := tenantIss.sign(t, map[string]any{
 		"sub":                "id-100",
@@ -233,7 +241,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Errorf("JWKS fetch count after rotation = %d, want 2", hits)
 	}
 
-	// 3. Platform Realm token works on /platform/v1 and is rejected on /demo/v1 with 403 auth.realm_mismatch.
+	// 3. Platform Realm 令牌可访问 /platform/v1，但访问租户路由 /demo/v1 须被拒绝并返回 403 auth.realm_mismatch。
 	platformToken := platformIss.sign(t, map[string]any{
 		"sub":         "op-9",
 		"realm":       "platform",
@@ -266,7 +274,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Error("expected X-Trace-Id and trace_id on 403 ProblemDetails")
 	}
 
-	// 4. Missing Authorization header -> 401 auth.unauthenticated.
+	// 4. 缺少 Authorization 请求头 -> 返回 401 auth.unauthenticated。
 	anonRec := httptest.NewRecorder()
 	r.ServeHTTP(anonRec, httptest.NewRequest(http.MethodGet, "/demo/v1/orders", nil))
 	if anonRec.Code != http.StatusUnauthorized {
@@ -278,7 +286,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Errorf("missing auth code = %q, want %q", anonProb.Code, rest.CodeAuthUnauthenticated)
 	}
 
-	// 5. Expired token -> 401 auth.expired_token.
+	// 5. 已过期令牌 -> 返回 401 auth.expired_token。
 	expiredToken := tenantIss.sign(t, map[string]any{
 		"sub":       "id-100",
 		"realm":     "tenant",
@@ -297,7 +305,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Errorf("expired token code = %q, want %q", expProb.Code, rest.CodeAuthExpiredToken)
 	}
 
-	// 6. Tenant token without tenant_id is rejected when WithRequireActiveTenant is enabled.
+	// 6. 启用 WithRequireActiveTenant 后，缺少 tenant_id 的租户令牌应被拒绝（403）。
 	noTenantToken := tenantIss.sign(t, map[string]any{
 		"sub":   "id-100",
 		"realm": "tenant",
@@ -310,7 +318,7 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Fatalf("token without Active Tenant status = %d, want 403; body=%s", ntRec.Code, ntRec.Body.String())
 	}
 
-	// 7. Tampered signature and untrusted issuer both return 401 auth.invalid_token.
+	// 7. 篡改签名的令牌与不受信任的签发者，都应返回 401 auth.invalid_token。
 	tampered := rotatedToken[:len(rotatedToken)-4] + "XXXX"
 	tampReq := httptest.NewRequest(http.MethodGet, "/demo/v1/orders", nil)
 	tampReq.Header.Set("Authorization", "Bearer "+tampered)
@@ -335,8 +343,8 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 		t.Fatalf("rogue issuer status = %d, want 401", rogueRec.Code)
 	}
 
-	// 8. Signed token missing exp claim MUST be rejected (never-expiring tokens forbidden)
-	//    and MUST NOT trigger an extra JWKS refresh.
+	// 8. 缺少 exp 声明的已签名令牌必须被拒绝（禁止永不过期的令牌），
+	//    并且因为属于声明校验失败，不得触发额外的 JWKS 远程刷新。
 	hitsBefore := tenantIss.hits.Load()
 	bNoExp := jwt.NewBuilder().
 		Issuer(tenantIss.issuer).
