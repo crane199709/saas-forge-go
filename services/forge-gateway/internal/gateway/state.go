@@ -84,8 +84,8 @@ func (v *RedisStateVerifier) verifyTenantPrincipal(ctx context.Context, p authct
 }
 
 func (v *RedisStateVerifier) verifyPlatformPrincipal(ctx context.Context, p authctx.Principal) error {
-	if p.OperatorID == "" {
-		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "token missing required operator claim")
+	if p.OperatorID == "" || p.OperatorVersion <= 0 {
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "token missing required operator claims")
 	}
 
 	keys := []string{
@@ -105,11 +105,9 @@ func (v *RedisStateVerifier) verifyPlatformPrincipal(ctx context.Context, p auth
 		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator is not active")
 	}
 
-	if p.OperatorVersion > 0 {
-		currentVersion, ok := redisStringValue(vals[1])
-		if !ok || currentVersion != strconv.FormatInt(p.OperatorVersion, 10) {
-			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator version mismatch")
-		}
+	currentVersion, ok := redisStringValue(vals[1])
+	if !ok || currentVersion != strconv.FormatInt(p.OperatorVersion, 10) {
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator version mismatch")
 	}
 
 	return nil

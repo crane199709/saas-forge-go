@@ -11,9 +11,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
-	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -29,9 +29,9 @@ type StateChecker interface {
 	Verify(ctx context.Context, principal authctx.Principal) error
 }
 
-// RateLimiter 抽象按租户（Active Tenant）的限流接口，返回是否放行以及被拒绝时建议的 Retry-After 秒数。
+// RateLimiter 抽象按租户（Active Tenant）的窗口限流接口，返回是否放行以及被拒绝时建议的 Retry-After 秒数。
 type RateLimiter interface {
-	Allow(ctx context.Context, tenantID string, qps int) (allowed bool, retryAfterSec int, err error)
+	Allow(ctx context.Context, tenantID string, limit int) (allowed bool, retryAfterSec int, err error)
 }
 
 // Options 配置 Gateway 实例的运行时依赖。
@@ -52,6 +52,7 @@ type Options struct {
 
 // Gateway 是 forge-gateway 的核心请求处理器，持有可原子热切换的路由快照与共享连接池。
 type Gateway struct {
+	reloadMu       sync.Mutex // 串行化 WatchRoutesFile 与 SIGHUP 并发热重载，避免旧快照晚写覆盖新快照
 	snapshot       atomic.Pointer[routeSnapshot]
 	verifier       *auth.Verifier
 	stateChecker   StateChecker
@@ -72,9 +73,9 @@ type Gateway struct {
 // routeSnapshot 是一份不可变的编译后路由快照；热重载时整体构造并原子替换指针，
 // 从而确保在途请求无锁完成、已有连接不被中断。
 type routeSnapshot struct {
-	byPrefix        map[string]*compiledService
-	orderedServices []*compiledService
-	tenantOverrides map[string]int
+	byPrefix         map[string]*compiledService
+	orderedServices  []*compiledService
+	tenantRateLimits map[string]int
 }
 
 type compiledService struct {
@@ -95,8 +96,8 @@ func New(opts Options) (*Gateway, error) {
 		logger = telemetry.NewLogger(telemetry.LogConfig{Service: "forge-gateway"})
 	}
 	rateCfg := opts.RateLimit
-	if rateCfg.DefaultQPS <= 0 {
-		rateCfg.DefaultQPS = 100
+	if rateCfg.DefaultLimit <= 0 {
+		rateCfg.DefaultLimit = 100
 	}
 	if rateCfg.Window <= 0 {
 		rateCfg.Window = time.Second
@@ -140,7 +141,7 @@ func New(opts Options) (*Gateway, error) {
 		transport:      transport,
 		ownedTransport: ownedTransport,
 		httpClient:     httpClient,
-		openAPI:        newOpenAPIAggregator(openAPICfg, httpClient),
+		openAPI:        newOpenAPIAggregator(openAPICfg, httpClient, catalog, logger),
 	}
 
 	if err := g.ReloadRoutes(opts.Routes); err != nil {
@@ -169,6 +170,9 @@ func (g *Gateway) Close() {
 // ReloadRoutes 校验并编译新的路由配置，校验全部通过后再原子替换在线快照；
 // 若新配置非法，保留原有快照不变并返回错误。
 func (g *Gateway) ReloadRoutes(routes RoutesConfig) error {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
 	snap, err := g.compileSnapshot(routes)
 	if err != nil {
 		return err
@@ -180,18 +184,27 @@ func (g *Gateway) ReloadRoutes(routes RoutesConfig) error {
 	return nil
 }
 
-// ReloadRoutesFile 从磁盘读取声明式路由 YAML 文件并热重载在线路由快照。
-func (g *Gateway) ReloadRoutesFile(path string) error {
-	routes, err := LoadRoutesFile(path)
+// ReloadRoutesBytes 从已读取的 YAML 字节解析并原子热重载在线路由快照（消除文件监听二次读盘 TOCTOU）。
+func (g *Gateway) ReloadRoutesBytes(raw []byte) error {
+	routes, err := LoadRoutesBytes(raw)
 	if err != nil {
 		return err
 	}
 	return g.ReloadRoutes(routes)
 }
 
+// ReloadRoutesFile 从磁盘读取声明式路由 YAML 文件并热重载在线路由快照。
+func (g *Gateway) ReloadRoutesFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fmt.Errorf("gateway: read routes file %q: %w", path, err)
+	}
+	return g.ReloadRoutesBytes(raw)
+}
+
 // WatchRoutesFile 以固定轮询间隔比对路由文件内容摘要（SHA-256），在文件变更时触发热重载。
 // 相比内核事件监听，摘要轮询能稳定兼容 Kubernetes ConfigMap 符号链接原子替换；
-// 首次轮询会同步一次最新磁盘文件，防止启动加载与监听启动窗口期内的变更被漏检。
+// 单次读盘同时用于摘要比较与热重载解析，彻底避免 TOCTOU。
 func (g *Gateway) WatchRoutesFile(ctx context.Context, path string, interval time.Duration) {
 	if interval <= 0 {
 		interval = 2 * time.Second
@@ -216,7 +229,7 @@ func (g *Gateway) WatchRoutesFile(ctx context.Context, path string, interval tim
 			if hasLastSum && sum == lastSum {
 				continue
 			}
-			if err := g.ReloadRoutesFile(path); err != nil {
+			if err := g.ReloadRoutesBytes(raw); err != nil {
 				g.logger.ErrorContext(ctx, "热重载网关路由失败，已回退保留旧快照", "path", path, "error", err.Error())
 				continue
 			}
@@ -269,18 +282,15 @@ func (g *Gateway) compileSnapshot(routes RoutesConfig) (*routeSnapshot, error) {
 		ordered = append(ordered, compiled)
 	}
 
-	overrides := make(map[string]int, len(g.defaultRateCfg.TenantOverrides)+len(routes.TenantOverrides))
-	for k, v := range g.defaultRateCfg.TenantOverrides {
-		overrides[k] = v
-	}
-	for k, v := range routes.TenantOverrides {
+	overrides := make(map[string]int, len(routes.TenantRateLimits))
+	for k, v := range routes.TenantRateLimits {
 		overrides[k] = v
 	}
 
 	return &routeSnapshot{
-		byPrefix:        byPrefix,
-		orderedServices: ordered,
-		tenantOverrides: overrides,
+		byPrefix:         byPrefix,
+		orderedServices:  ordered,
+		tenantRateLimits: overrides,
 	}, nil
 }
 
@@ -290,16 +300,6 @@ func (g *Gateway) buildReverseProxy(svc *compiledService) *httputil.ReverseProxy
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(svc.upstreamURL)
 			pr.SetXForwarded()
-			// 若服务声明了 strip_prefix，则在转发上游前剥离 Service Prefix；
-			// 默认保留完整 /<service_prefix>/v1/... 路径以匹配 ADR-0005。
-			if svc.route.StripPrefix {
-				trimmed := strings.TrimPrefix(pr.Out.URL.Path, svc.route.Prefix)
-				if trimmed == "" {
-					trimmed = "/"
-				}
-				pr.Out.URL.Path = trimmed
-				pr.Out.URL.RawPath = ""
-			}
 			// 强制清除任何客户端自带的网关保留安全头，随后仅写入经本次请求校验通过的可信上下文。
 			stripSecurityHeaders(pr.Out.Header)
 			if clientIP := g.clientIP.Resolve(pr.In); clientIP != "" {
@@ -312,10 +312,10 @@ func (g *Gateway) buildReverseProxy(svc *compiledService) *httputil.ReverseProxy
 			telemetry.InjectHTTPHeaders(pr.In.Context(), pr.Out.Header)
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// 保证响应头始终携带网关统一的 X-Trace-Id，不被上游空值或不同值覆盖。
-			if traceID := telemetry.TraceIDFromContext(resp.Request.Context()); traceID != "" {
-				resp.Header.Set(telemetry.TraceIDHeader, traceID)
-			}
+			// telemetry.HTTPMiddleware 已在 ResponseWriter 上写入网关统一的 X-Trace-Id；
+			// ReverseProxy 拷贝上游响应头时使用 Header.Add，因此必须剔除上游响应中的 X-Trace-Id，
+			// 防止最终响应出现重复的 X-Trace-Id 头或被上游覆盖。
+			resp.Header.Del(telemetry.TraceIDHeader)
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, proxyErr error) {
@@ -371,49 +371,15 @@ func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
-	// 规范化路径（消除 ".." 与重复斜杠），防止路径穿越绕过 /internal/v1/** 拦截或匿名白名单边界。
+	// 规范化路径（消除 ".." 与重复斜杠），防止路径穿越绕过 /internal/** 拦截或匿名白名单边界。
 	cleanPath := canonicalRequestPath(r.URL.Path)
 
-	// 网关内置健康检查端点，遵循健康检查标准格式。
-	if (cleanPath == "/healthz" || cleanPath == "/health") && r.Method == http.MethodGet {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+	// 1. 网关内置健康检查与统一 OpenAPI 3.1 文档入口（仅允许 GET，其他方法返回 405）。
+	if handled := g.tryServeBuiltin(w, r, cleanPath); handled {
 		return
 	}
 
-	// 网关统一 OpenAPI 3.1 聚合文档与服务索引入口。
-	if r.Method == http.MethodGet && (cleanPath == "/openapi.json" || cleanPath == "/openapi/services" || (strings.HasPrefix(cleanPath, "/openapi/") && strings.HasSuffix(cleanPath, ".json"))) {
-		snap := g.snapshot.Load()
-		if snap == nil {
-			rest.WriteProblem(w, r, g.catalog, rest.NewError(
-				http.StatusServiceUnavailable,
-				rest.CodeSystemUnavailable,
-				"gateway routing table not initialized",
-			))
-			return
-		}
-		switch cleanPath {
-		case "/openapi.json":
-			g.openAPI.ServeAggregated(w, r, g.catalog, snap)
-		case "/openapi/services":
-			g.openAPI.ServeServicesIndex(w, snap)
-		default:
-			svcName := strings.TrimSuffix(strings.TrimPrefix(cleanPath, "/openapi/"), ".json")
-			if svcName == "" || strings.Contains(svcName, "/") {
-				rest.WriteProblem(w, r, g.catalog, rest.NewError(
-					http.StatusNotFound,
-					rest.CodeResourceNotFound,
-					"openapi document not found",
-				))
-				return
-			}
-			g.openAPI.ServeSingleService(w, r, g.catalog, snap, svcName)
-		}
-		return
-	}
-
-	// 无论任何路由配置或认证状态，一律阻断外部访问 /internal/v1/**。
+	// 2. 无论任何路由配置或认证状态，一律阻断外部访问 /internal/**（含 /internal/v1/** 与 /<prefix>/internal/**）。
 	if isInternalPath(cleanPath) || isInternalPath(canonicalRequestPath(r.URL.EscapedPath())) {
 		rest.WriteProblem(w, r, g.catalog, rest.NewError(
 			http.StatusForbidden,
@@ -423,13 +389,8 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	snap := g.snapshot.Load()
-	if snap == nil {
-		rest.WriteProblem(w, r, g.catalog, rest.NewError(
-			http.StatusServiceUnavailable,
-			rest.CodeSystemUnavailable,
-			"gateway routing table not initialized",
-		))
+	snap, ok := g.loadSnapshotOrError(w, r)
+	if !ok {
 		return
 	}
 
@@ -457,8 +418,8 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 未命中显式匿名白名单的请求默认一律强制认证。
-	rawToken, ok := extractBearerToken(req.Header.Get("Authorization"))
+	// 3. 未命中显式匿名白名单的请求默认一律强制认证。
+	rawToken, ok := auth.ExtractBearerToken(req.Header.Get("Authorization"))
 	if !ok {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="forge-gateway"`)
 		rest.WriteProblem(w, req, g.catalog, rest.NewError(
@@ -468,41 +429,32 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		))
 		return
 	}
-	if g.verifier == nil {
+	if g.verifier == nil || g.stateChecker == nil {
+		// 依据安全边界约定，JWT 验签器与 Redis 实时状态校验器均不得静默降级跳过（必须 fail-closed）。
 		rest.WriteProblem(w, req, g.catalog, rest.NewError(
 			http.StatusServiceUnavailable,
 			rest.CodeSystemUnavailable,
-			"gateway auth verifier is not configured",
+			"gateway authentication pipeline is not configured",
 		))
 		return
 	}
 
 	principal, err := g.verifier.Verify(req.Context(), rawToken, svc.route.Realm)
 	if err != nil {
-		var re *rest.Error
-		if errors.As(err, &re) && re.Status == http.StatusUnauthorized {
-			w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-		}
-		rest.WriteProblem(w, req, g.catalog, err)
+		g.writeAuthProblem(w, req, err)
 		return
 	}
 
-	// 实时核对 Redis 中的 Membership version / 状态、Tenant 状态（及 Platform Realm 的 Operator 状态）。
-	if g.stateChecker != nil {
-		if err := g.stateChecker.Verify(req.Context(), principal); err != nil {
-			var re *rest.Error
-			if errors.As(err, &re) && re.Status == http.StatusUnauthorized {
-				w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
-			}
-			rest.WriteProblem(w, req, g.catalog, err)
-			return
-		}
+	// 4. 实时核对 Redis 中的 Membership version / 状态、Tenant 状态（及 Platform Realm 的 Operator 状态）。
+	if err := g.stateChecker.Verify(req.Context(), principal); err != nil {
+		g.writeAuthProblem(w, req, err)
+		return
 	}
 
-	// 基于已验签 Token 中的 tenant_id（Active Tenant）执行按租户公平限流；Platform Realm 无租户不参与租户限流。
+	// 5. 基于已验签 Token 中的 tenant_id（Active Tenant）执行按租户公平限流；Platform Realm 无租户不参与租户限流。
 	if g.rateLimiter != nil && principal.Realm == authctx.RealmTenant && principal.ActiveTenantID != "" {
-		limit := g.defaultRateCfg.DefaultQPS
-		if override, exists := snap.tenantOverrides[principal.ActiveTenantID]; exists && override > 0 {
+		limit := g.defaultRateCfg.DefaultLimit
+		if override, exists := snap.tenantRateLimits[principal.ActiveTenantID]; exists && override > 0 {
 			limit = override
 		}
 		allowed, retryAfter, rlErr := g.rateLimiter.Allow(req.Context(), principal.ActiveTenantID, limit)
@@ -531,6 +483,81 @@ func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	svc.proxy.ServeHTTP(w, req.WithContext(ctx))
 }
 
+func (g *Gateway) tryServeBuiltin(w http.ResponseWriter, r *http.Request, cleanPath string) bool {
+	isHealth := cleanPath == "/healthz" || cleanPath == "/health"
+	isDocs := cleanPath == "/docs"
+	isOpenAPIAgg := cleanPath == "/openapi.json"
+	isOpenAPIIndex := cleanPath == "/openapi/services"
+	isOpenAPISingle := strings.HasPrefix(cleanPath, "/openapi/") && strings.HasSuffix(cleanPath, ".json")
+
+	if !isHealth && !isDocs && !isOpenAPIAgg && !isOpenAPIIndex && !isOpenAPISingle {
+		return false
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		rest.WriteProblem(w, r, g.catalog, rest.NewError(
+			http.StatusMethodNotAllowed,
+			rest.CodeRequestMethod,
+			"method not allowed for builtin gateway endpoint",
+		))
+		return true
+	}
+
+	if isHealth {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": "ok"})
+		return true
+	}
+
+	snap, ok := g.loadSnapshotOrError(w, r)
+	if !ok {
+		return true
+	}
+
+	switch {
+	case isDocs:
+		g.openAPI.ServeDocs(w, snap)
+	case isOpenAPIAgg:
+		g.openAPI.ServeAggregated(w, r, snap)
+	case isOpenAPIIndex:
+		g.openAPI.ServeServicesIndex(w, snap)
+	default:
+		svcName := strings.TrimSuffix(strings.TrimPrefix(cleanPath, "/openapi/"), ".json")
+		if svcName == "" || strings.Contains(svcName, "/") {
+			rest.WriteProblem(w, r, g.catalog, rest.NewError(
+				http.StatusNotFound,
+				rest.CodeResourceNotFound,
+				"openapi document not found",
+			))
+			return true
+		}
+		g.openAPI.ServeSingleService(w, r, snap, svcName)
+	}
+	return true
+}
+
+func (g *Gateway) loadSnapshotOrError(w http.ResponseWriter, r *http.Request) (*routeSnapshot, bool) {
+	snap := g.snapshot.Load()
+	if snap == nil {
+		rest.WriteProblem(w, r, g.catalog, rest.NewError(
+			http.StatusServiceUnavailable,
+			rest.CodeSystemUnavailable,
+			"gateway routing table not initialized",
+		))
+		return nil, false
+	}
+	return snap, true
+}
+
+func (g *Gateway) writeAuthProblem(w http.ResponseWriter, r *http.Request, err error) {
+	var re *rest.Error
+	if errors.As(err, &re) && re.Status == http.StatusUnauthorized {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+	}
+	rest.WriteProblem(w, r, g.catalog, err)
+}
+
 func (s *routeSnapshot) matchService(cleanPath string) *compiledService {
 	trimmed := strings.TrimPrefix(cleanPath, "/")
 	if trimmed == "" {
@@ -550,30 +577,6 @@ func (s *compiledService) isAnonymous(method, cleanPath string) bool {
 		}
 	}
 	return false
-}
-
-func canonicalRequestPath(p string) string {
-	if p == "" {
-		return "/"
-	}
-	cleaned := path.Clean("/" + p)
-	return cleaned
-}
-
-func extractBearerToken(header string) (string, bool) {
-	header = strings.TrimSpace(header)
-	if header == "" {
-		return "", false
-	}
-	scheme, token, found := strings.Cut(header, " ")
-	if !found || !strings.EqualFold(scheme, "Bearer") {
-		return "", false
-	}
-	token = strings.TrimSpace(token)
-	if token == "" {
-		return "", false
-	}
-	return token, true
 }
 
 func stripSecurityHeaders(h http.Header) {

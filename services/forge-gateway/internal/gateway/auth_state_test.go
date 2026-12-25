@@ -184,10 +184,12 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 	_ = resp.Body.Close()
 	mustSetRedis(t, ctx, isolated.Client, auth.TenantStatusKey(isolated.Prefix, tenantID), auth.TenantStatusActive)
 
-	// 2. 外部访问 /internal/v1/**（含前缀与路径穿越变体）即使携带合法 Token 也一律返回 403。
+	// 2. 外部访问所有 /internal/**（含 v1、ops、带前缀与路径穿越变体）即使携带合法 Token 也一律返回 403。
 	for _, internalPath := range []string{
 		"/internal/v1/ops/dead-events",
+		"/internal/ops/dead-events",
 		"/demo/internal/v1/ops/dead-events",
+		"/demo/internal/ops/tasks",
 		"/demo/v1/../internal/v1/ops/dead-events",
 	} {
 		r := doReq(http.MethodGet, internalPath, tenantToken)
@@ -222,14 +224,45 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 	}
 	mustSetRedis(t, ctx, isolated.Client, auth.TenantStatusKey(isolated.Prefix, tenantID), auth.TenantStatusActive)
 
-	// 7. Platform Operator 停用或版本变化后立即失效。
+	// 7. Platform Operator 缺失版本号、版本变化或停用后均立即失效（不允许跳过版本检查）。
+	platformTokenNoVer := platformIssuer.sign(t, map[string]any{
+		"sub":                operatorID,
+		auth.ClaimRealm:      string(authctx.RealmPlatform),
+		auth.ClaimOperatorID: operatorID,
+	}, time.Now().Add(5*time.Minute))
+	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformTokenNoVer), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorVersionKey(isolated.Prefix, operatorID), "4")
 	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorVersionKey(isolated.Prefix, operatorID), "3")
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorStatusKey(isolated.Prefix, operatorID), "disabled")
 	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 
-	// 8. Redis 不可用时必须 fail-closed 返回 503 system.unavailable（不能返回 401 误导客户端登出，更不能放行）。
+	// 8. 未配置 StateChecker 时必须 fail-closed 返回 503，绝不静默跳过即时失效检查。
+	noStateGW, err := gateway.New(gateway.Options{
+		Routes: gateway.RoutesConfig{
+			Services: []gateway.ServiceRoute{
+				{Prefix: "/demo", Upstream: upstream.URL, Realm: authctx.RealmTenant},
+			},
+		},
+		Verifier: verifier,
+	})
+	if err != nil {
+		t.Fatalf("gateway.New without stateChecker: %v", err)
+	}
+	defer noStateGW.Close()
+	noStateSrv := httptest.NewServer(noStateGW.Handler())
+	defer noStateSrv.Close()
+
+	noStateReq, _ := http.NewRequest(http.MethodGet, noStateSrv.URL+"/demo/v1/orders", nil)
+	noStateReq.Header.Set("Authorization", "Bearer "+tenantToken)
+	noStateResp, err := http.DefaultClient.Do(noStateReq)
+	if err != nil {
+		t.Fatalf("do noState req: %v", err)
+	}
+	assertProblemResponse(t, noStateResp, http.StatusServiceUnavailable, rest.CodeSystemUnavailable)
+
+	// 9. Redis 不可用时必须 fail-closed 返回 503 system.unavailable（不能返回 401 误导客户端登出，更不能放行）。
 	brokenRedis := redis.NewClient(&redis.Options{
 		Addr:        "127.0.0.1:1",
 		DialTimeout: 100 * time.Millisecond,

@@ -68,7 +68,7 @@ func Middleware(verifier *Verifier, opts ...MiddlewareOption) func(http.Handler)
 				return
 			}
 
-			rawToken, ok := extractBearerToken(r.Header.Get("Authorization"))
+			rawToken, ok := ExtractBearerToken(r.Header.Get("Authorization"))
 			if !ok {
 				rest.WriteProblem(w, r, cfg.catalog, rest.NewError(
 					http.StatusUnauthorized,
@@ -100,8 +100,8 @@ func Middleware(verifier *Verifier, opts ...MiddlewareOption) func(http.Handler)
 	}
 }
 
-// extractBearerToken 解析形如 "Bearer <token>" 的 Authorization 请求头（协议名不区分大小写）。
-func extractBearerToken(header string) (string, bool) {
+// ExtractBearerToken 解析形如 "Bearer <token>" 的 Authorization 请求头（协议名不区分大小写）。
+func ExtractBearerToken(header string) (string, bool) {
 	header = strings.TrimSpace(header)
 	if header == "" {
 		return "", false

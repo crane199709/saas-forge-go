@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/crane199709/saas-forge-go/sdk/authctx"
+	sdkcfg "github.com/crane199709/saas-forge-go/sdk/config"
 	"github.com/crane199709/saas-forge-go/sdk/rest"
 	"github.com/crane199709/saas-forge-go/sdk/telemetry"
 	"github.com/crane199709/saas-forge-go/services/forge-gateway/internal/gateway"
@@ -20,7 +21,7 @@ import (
 
 func TestLoadConfigFailFastAndEnvOverride(t *testing.T) {
 	// 缺少必填的环境相关地址（监听地址、Redis、双 Realm Issuer/JWKS）时必须启动失败。
-	if _, err := gateway.LoadConfig(gateway.WithEnvLookup(func(string) (string, bool) { return "", false })); err == nil {
+	if _, _, err := gateway.LoadConfig(sdkcfg.WithEnvLookup(func(string) (string, bool) { return "", false })); err == nil {
 		t.Fatalf("expected LoadConfig to fail when required fields are missing")
 	}
 
@@ -45,17 +46,17 @@ services:
 	}
 
 	env := map[string]string{
-		"FORGE_GATEWAY_LISTEN_ADDR":         ":18080",
-		"FORGE_GATEWAY_ROUTES_FILE":         routesFile,
-		"FORGE_REDIS_ADDR":                  "redis:6379",
-		"FORGE_AUTH_TENANT_ISSUER":          "https://auth.example.com/iam",
-		"FORGE_AUTH_TENANT_JWKS_URL":        "http://forge-core:8101/oauth2/jwks",
-		"FORGE_AUTH_PLATFORM_ISSUER":        "https://auth.example.com/platform",
-		"FORGE_AUTH_PLATFORM_JWKS_URL":      "http://forge-core:8101/platform/oauth2/jwks",
-		"FORGE_GATEWAY_RATELIMIT_DEFAULT_QPS": "50",
+		"FORGE_GATEWAY_LISTEN_ADDR":             ":18080",
+		"FORGE_GATEWAY_ROUTES_FILE":             routesFile,
+		"FORGE_REDIS_ADDR":                      "redis:6379",
+		"FORGE_AUTH_TENANT_ISSUER":              "https://auth.example.com/iam",
+		"FORGE_AUTH_TENANT_JWKS_URL":            "http://forge-core:8101/oauth2/jwks",
+		"FORGE_AUTH_PLATFORM_ISSUER":            "https://auth.example.com/platform",
+		"FORGE_AUTH_PLATFORM_JWKS_URL":          "http://forge-core:8101/platform/oauth2/jwks",
+		"FORGE_GATEWAY_RATELIMIT_DEFAULT_LIMIT": "50",
 	}
 
-	cfg, err := gateway.LoadConfig(gateway.WithEnvLookup(func(k string) (string, bool) {
+	cfg, routes, err := gateway.LoadConfig(sdkcfg.WithEnvLookup(func(k string) (string, bool) {
 		v, ok := env[k]
 		return v, ok
 	}))
@@ -68,20 +69,39 @@ services:
 	if cfg.Redis.Addr != "redis:6379" {
 		t.Errorf("Redis.Addr = %q, want redis:6379", cfg.Redis.Addr)
 	}
-	if cfg.RateLimit.DefaultQPS != 50 {
-		t.Errorf("DefaultQPS = %d, want 50", cfg.RateLimit.DefaultQPS)
+	if cfg.RateLimit.DefaultLimit != 50 {
+		t.Errorf("DefaultLimit = %d, want 50", cfg.RateLimit.DefaultLimit)
 	}
-	if len(cfg.Routes.Services) != 2 {
-		t.Fatalf("expected 2 service routes, got %d", len(cfg.Routes.Services))
+	if len(routes.Services) != 2 {
+		t.Fatalf("expected 2 service routes, got %d", len(routes.Services))
 	}
-	if cfg.Routes.Services[0].Prefix != "/iam" || cfg.Routes.Services[0].Realm != authctx.RealmTenant {
-		t.Errorf("unexpected first service route: %+v", cfg.Routes.Services[0])
+	if routes.Services[0].Prefix != "/iam" || routes.Services[0].Realm != authctx.RealmTenant {
+		t.Errorf("unexpected first service route: %+v", routes.Services[0])
+	}
+
+	// 验证声明式路由校验会拒绝路径穿越到 /internal/** 以及 /internal/ops/** 的匿名白名单配置。
+	for _, badPath := range []string{"/iam/internal/v1/ops", "/iam/internal/ops/tasks", "/iam/v1/../internal/v1/ops"} {
+		bad := gateway.RoutesConfig{
+			Services: []gateway.ServiceRoute{
+				{
+					Prefix:   "/iam",
+					Upstream: "http://forge-core:8101",
+					Realm:    authctx.RealmTenant,
+					AnonymousPaths: []gateway.AnonymousRule{
+						{Methods: []string{"GET"}, Path: badPath},
+					},
+				},
+			},
+		}
+		if err := bad.Validate(); err == nil {
+			t.Errorf("expected Validate to reject internal anonymous path %q", badPath)
+		}
 	}
 
 	// 验证仓库提供的示例配置与路由清单可直接被 LoadConfig 解析并通过全部校验，防止文档示例漂移。
-	exampleCfg, err := gateway.LoadConfig(
-		gateway.WithYAMLFile(filepath.Join("..", "..", "..", "..", "deploy", "forge-gateway.example.yaml")),
-		gateway.WithEnvLookup(func(k string) (string, bool) {
+	_, exampleRoutes, err := gateway.LoadConfig(
+		sdkcfg.WithYAMLFile(filepath.Join("..", "..", "..", "..", "deploy", "forge-gateway.example.yaml")),
+		sdkcfg.WithEnvLookup(func(k string) (string, bool) {
 			if k == "FORGE_GATEWAY_ROUTES_FILE" {
 				return filepath.Join("..", "..", "..", "..", "deploy", "forge-gateway.routes.example.yaml"), true
 			}
@@ -91,17 +111,18 @@ services:
 	if err != nil {
 		t.Fatalf("LoadConfig example yaml failed: %v", err)
 	}
-	if len(exampleCfg.Routes.Services) < 3 {
-		t.Errorf("expected at least 3 example services, got %d", len(exampleCfg.Routes.Services))
+	if len(exampleRoutes.Services) < 3 {
+		t.Errorf("expected at least 3 example services, got %d", len(exampleRoutes.Services))
 	}
 }
 
 func TestDeclarativeRoutingAnonymousAndHotReloadPreservesInFlight(t *testing.T) {
-	// 启动两个上游服务：upstreamA 模拟在途长请求，upstreamB 作为热重载切换后的新上游。
+	// 启动两个上游服务：upstreamA 模拟在途长请求（且故意回写不同的 X-Trace-Id 验证不会产生重复头），upstreamB 作为热重载后的新上游。
 	inFlightEntered := make(chan struct{})
 	releaseInFlight := make(chan struct{})
 
 	upstreamA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(telemetry.TraceIDHeader, "upstream-should-be-stripped")
 		if r.URL.Path == "/demo/v1/public/slow" {
 			close(inFlightEntered)
 			<-releaseInFlight
@@ -154,7 +175,7 @@ services:
 	srv := httptest.NewServer(gw.Handler())
 	defer srv.Close()
 
-	// 1. 匿名白名单路径 GET /demo/v1/public/ping 应直接转发到上游 A 并携带 X-Trace-Id。
+	// 1. 匿名白名单路径 GET /demo/v1/public/ping 应直接转发到上游 A，且仅携带唯一一条网关 X-Trace-Id 响应头。
 	resp, err := http.Get(srv.URL + "/demo/v1/public/ping")
 	if err != nil {
 		t.Fatalf("GET public ping: %v", err)
@@ -164,8 +185,9 @@ services:
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("status = %d, want 200; body=%s", resp.StatusCode, body)
 	}
-	if resp.Header.Get(telemetry.TraceIDHeader) == "" {
-		t.Errorf("expected %s header on proxied response", telemetry.TraceIDHeader)
+	traceVals := resp.Header.Values(telemetry.TraceIDHeader)
+	if len(traceVals) != 1 || traceVals[0] == "" || traceVals[0] == "upstream-should-be-stripped" {
+		t.Errorf("expected single gateway %s header, got %v", telemetry.TraceIDHeader, traceVals)
 	}
 	if !strings.Contains(string(body), `"upstream":"A"`) {
 		t.Errorf("expected upstream A, got %s", body)
@@ -178,14 +200,23 @@ services:
 	}
 	assertProblemResponse(t, postResp, http.StatusUnauthorized, rest.CodeAuthUnauthenticated)
 
-	// 3. 未注册的 Service Prefix 应返回 404 RFC 9457。
+	// 3. 内置端点（/healthz、/openapi.json）收到非 GET 请求应返回 405 Method Not Allowed。
+	for _, builtinPath := range []string{"/healthz", "/openapi.json"} {
+		badMethodResp, mErr := http.Post(srv.URL+builtinPath, "application/json", strings.NewReader(`{}`))
+		if mErr != nil {
+			t.Fatalf("POST %s: %v", builtinPath, mErr)
+		}
+		assertProblemResponse(t, badMethodResp, http.StatusMethodNotAllowed, rest.CodeRequestMethod)
+	}
+
+	// 4. 未注册的 Service Prefix 应返回 404 RFC 9457。
 	notFoundResp, err := http.Get(srv.URL + "/unknown/v1/items")
 	if err != nil {
 		t.Fatalf("GET unknown prefix: %v", err)
 	}
 	assertProblemResponse(t, notFoundResp, http.StatusNotFound, rest.CodeResourceNotFound)
 
-	// 4. 验证热重载不中断在途连接：先发起一个阻塞在上游 A 的慢请求，再热重载切换到上游 B。
+	// 5. 验证热重载不中断在途连接：先发起一个阻塞在上游 A 的慢请求，再热重载切换到上游 B。
 	var wg sync.WaitGroup
 	var slowStatus int
 	var slowBody string
@@ -254,10 +285,11 @@ func assertProblemResponse(t *testing.T, resp *http.Response, wantStatus int, wa
 	if !strings.HasPrefix(ct, "application/problem+json") {
 		t.Errorf("Content-Type = %q, want application/problem+json", ct)
 	}
-	traceID := resp.Header.Get(telemetry.TraceIDHeader)
-	if traceID == "" {
-		t.Errorf("expected non-empty %s header", telemetry.TraceIDHeader)
+	traceVals := resp.Header.Values(telemetry.TraceIDHeader)
+	if len(traceVals) != 1 || traceVals[0] == "" {
+		t.Errorf("expected single non-empty %s header, got %v", telemetry.TraceIDHeader, traceVals)
 	}
+	traceID := resp.Header.Get(telemetry.TraceIDHeader)
 
 	var problem rest.ProblemDetails
 	if err := json.NewDecoder(resp.Body).Decode(&problem); err != nil {

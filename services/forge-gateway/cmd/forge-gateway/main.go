@@ -35,10 +35,10 @@ func main() {
 func run(configFile string) error {
 	var loadOpts []sdkcfg.Option
 	if trimmed := strings.TrimSpace(configFile); trimmed != "" {
-		loadOpts = append(loadOpts, gateway.WithYAMLFile(trimmed))
+		loadOpts = append(loadOpts, sdkcfg.WithYAMLFile(trimmed))
 	}
 
-	cfg, err := gateway.LoadConfig(loadOpts...)
+	cfg, routes, err := gateway.LoadConfig(loadOpts...)
 	if err != nil {
 		return fmt.Errorf("加载网关配置失败: %w", err)
 	}
@@ -97,7 +97,7 @@ func run(configFile string) error {
 	}
 
 	gw, err := gateway.New(gateway.Options{
-		Routes:         cfg.Routes,
+		Routes:         routes,
 		Verifier:       verifier,
 		StateChecker:   gateway.NewRedisStateVerifier(redisClient, cfg.Redis.KeyPrefix),
 		RateLimiter:    gateway.NewRedisTenantRateLimiter(redisClient, cfg.Redis.KeyPrefix, cfg.RateLimit.Window),

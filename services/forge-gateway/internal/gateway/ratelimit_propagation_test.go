@@ -99,7 +99,7 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 				{Prefix: "/demo", Upstream: upstream.URL, Realm: authctx.RealmTenant},
 				{Prefix: "/platform", Upstream: upstream.URL, Realm: authctx.RealmPlatform},
 			},
-			TenantOverrides: map[string]int{
+			TenantRateLimits: map[string]int{
 				tenantB: 1,
 			},
 		},
@@ -107,9 +107,10 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 		StateChecker: gateway.NewRedisStateVerifier(isolated.Client, isolated.Prefix),
 		RateLimiter:  limiter,
 		RateLimit: gateway.RateLimitConfig{
-			DefaultQPS: 2,
-			Window:     rateWindow,
+			DefaultLimit: 2,
+			Window:       rateWindow,
 		},
+		TrustedProxies: []string{"::ffff:127.0.0.1"},
 		TracerProvider: tp,
 	})
 	if err != nil {
@@ -147,10 +148,11 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 		auth.ClaimOperatorVersion: 1,
 	}, time.Now().Add(5*time.Minute))
 
-	// 1. Tenant A 第 1 次请求：附带 traceparent 与伪造的 X-Forge-* 头，验证下游收到真实上下文且伪造头被剥离。
+	// 1. Tenant A 第 1 次请求：附带 traceparent、可信代理 XFF（含畸形项验证过滤）与伪造的 X-Forge-* 头。
 	req1, _ := http.NewRequest(http.MethodGet, srv.URL+"/demo/v1/echo", nil)
 	req1.Header.Set("Authorization", "Bearer "+tokenA)
 	req1.Header.Set("traceparent", "00-"+fixedTraceID+"-00f067aa0ba902b7-01")
+	req1.Header.Set("X-Forwarded-For", "198.51.100.7, unknown, 127.0.0.1")
 	req1.Header.Set(auth.HeaderTenantID, "spoofed-tenant")
 	req1.Header.Set(auth.HeaderOperatorID, "spoofed-operator")
 	req1.Header.Set(auth.HeaderRealm, "platform")
@@ -163,8 +165,8 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 	if resp1.StatusCode != http.StatusOK {
 		t.Fatalf("req1 status = %d, want 200", resp1.StatusCode)
 	}
-	if got := resp1.Header.Get(telemetry.TraceIDHeader); got != fixedTraceID {
-		t.Errorf("X-Trace-Id = %q, want %q", got, fixedTraceID)
+	if vals := resp1.Header.Values(telemetry.TraceIDHeader); len(vals) != 1 || vals[0] != fixedTraceID {
+		t.Errorf("X-Trace-Id values = %v, want single [%q]", vals, fixedTraceID)
 	}
 	var gotHeaders map[string]string
 	if err := json.NewDecoder(resp1.Body).Decode(&gotHeaders); err != nil {
@@ -187,11 +189,11 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 	if gotHeaders[auth.HeaderOperatorID] != "" {
 		t.Errorf("spoofed operator header should be stripped, got %q", gotHeaders[auth.HeaderOperatorID])
 	}
-	if gotHeaders[auth.HeaderClientIP] == "203.0.113.99" || gotHeaders[auth.HeaderClientIP] == "" {
-		t.Errorf("expected real remote client IP rather than spoofed header, got %q", gotHeaders[auth.HeaderClientIP])
+	if gotHeaders[auth.HeaderClientIP] != "198.51.100.7" {
+		t.Errorf("expected trusted-proxy resolved client IP 198.51.100.7 (skipping malformed XFF), got %q", gotHeaders[auth.HeaderClientIP])
 	}
 
-	// 2. Tenant A 第 2 次请求（DELETE 返回 204 No Content）：消耗第 2 个配额，并确认 204 依然携带 X-Trace-Id。
+	// 2. Tenant A 第 2 次请求（DELETE 返回 204 No Content）：消耗第 2 个配额，并确认 204 携带唯一一条 X-Trace-Id。
 	req2, _ := http.NewRequest(http.MethodDelete, srv.URL+"/demo/v1/items/123", nil)
 	req2.Header.Set("Authorization", "Bearer "+tokenA)
 	req2.Header.Set("traceparent", "00-"+fixedTraceID+"-00f067aa0ba902b7-01")
@@ -203,8 +205,8 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 	if resp2.StatusCode != http.StatusNoContent {
 		t.Fatalf("req2 status = %d, want 204", resp2.StatusCode)
 	}
-	if got := resp2.Header.Get(telemetry.TraceIDHeader); got != fixedTraceID {
-		t.Errorf("204 response X-Trace-Id = %q, want %q", got, fixedTraceID)
+	if vals := resp2.Header.Values(telemetry.TraceIDHeader); len(vals) != 1 || vals[0] != fixedTraceID {
+		t.Errorf("204 response X-Trace-Id values = %v, want single [%q]", vals, fixedTraceID)
 	}
 
 	// 3. Tenant A 第 3 次请求（即使尝试伪造 X-Forge-Tenant-Id 为 Tenant B）应被按租户限流拒绝：429 + Retry-After + RFC 9457。

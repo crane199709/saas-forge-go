@@ -18,7 +18,7 @@ auth:
     jwks_url: "http://forge-core:8101/platform/oauth2/jwks"
 
 rate_limit:
-  default_qps: 100
+  default_limit: 100
   window: 1s
 
 openapi:

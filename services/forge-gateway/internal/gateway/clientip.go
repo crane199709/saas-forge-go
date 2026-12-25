@@ -16,28 +16,17 @@ type clientIPResolver struct {
 func newClientIPResolver(entries []string) *clientIPResolver {
 	r := &clientIPResolver{}
 	for _, raw := range entries {
-		entry := strings.TrimSpace(raw)
-		if entry == "" {
+		if strings.TrimSpace(raw) == "" {
 			continue
 		}
-		if strings.Contains(entry, "/") {
-			if p, err := netip.ParsePrefix(entry); err == nil {
-				r.trustedPrefixes = append(r.trustedPrefixes, p)
-			}
-			continue
-		}
-		if addr, err := netip.ParseAddr(entry); err == nil {
-			r.trustedPrefixes = append(r.trustedPrefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		if p, err := parseTrustedProxy(raw); err == nil {
+			r.trustedPrefixes = append(r.trustedPrefixes, p)
 		}
 	}
 	return r
 }
 
-func (r *clientIPResolver) isTrusted(rawIP string) bool {
-	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
-		return false
-	}
+func (r *clientIPResolver) isTrusted(addr netip.Addr) bool {
 	addr = addr.Unmap()
 	for _, p := range r.trustedPrefixes {
 		if p.Contains(addr) {
@@ -47,33 +36,43 @@ func (r *clientIPResolver) isTrusted(rawIP string) bool {
 	return false
 }
 
-// Resolve 返回可信客户端 IP：仅当直连远端属于受信任代理时，才从右向左扫描 X-Forwarded-For，
-// 取第一个非受信任代理地址；否则直接使用 TCP 远端地址。
+// Resolve 返回规范化后的可信客户端 IP：仅当直连远端属于受信任代理时，才从右向左扫描 X-Forwarded-For，
+// 跳过畸形非 IP 项并取第一个非受信任代理的合法 IP；否则直接使用 TCP 远端地址。
 func (r *clientIPResolver) Resolve(req *http.Request) string {
-	remoteIP := extractHost(req.RemoteAddr)
-	if remoteIP == "" {
+	remoteHost := extractHost(req.RemoteAddr)
+	if remoteHost == "" {
 		return ""
 	}
-	if !r.isTrusted(remoteIP) {
-		return remoteIP
+	remoteAddr, err := netip.ParseAddr(remoteHost)
+	if err != nil {
+		return remoteHost
+	}
+	remoteAddr = remoteAddr.Unmap()
+	if !r.isTrusted(remoteAddr) {
+		return remoteAddr.String()
 	}
 
-	var hops []string
+	var hops []netip.Addr
 	for _, header := range req.Header.Values("X-Forwarded-For") {
 		for _, part := range strings.Split(header, ",") {
-			if ip := strings.TrimSpace(part); ip != "" {
-				hops = append(hops, ip)
+			hopStr := strings.TrimSpace(part)
+			if hopStr == "" {
+				continue
+			}
+			// 仅采信合法 IP 地址，忽略 "unknown" 或伪造的非 IP 文本，防止脏值流入下游。
+			if parsed, parseErr := netip.ParseAddr(hopStr); parseErr == nil {
+				hops = append(hops, parsed.Unmap())
 			}
 		}
 	}
-	candidate := remoteIP
+	candidate := remoteAddr
 	for i := len(hops) - 1; i >= 0; i-- {
 		candidate = hops[i]
 		if !r.isTrusted(candidate) {
-			return candidate
+			return candidate.String()
 		}
 	}
-	return candidate
+	return candidate.String()
 }
 
 func extractHost(remoteAddr string) string {
