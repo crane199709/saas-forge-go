@@ -5,6 +5,7 @@
 ## Unreleased
 
 ### Added
+- **仓库静态守卫（`repoguard`）与 `forbidigo` 门禁**：新增 `scripts/repoguard`（接入 `make check-guards` / `make lint`）与 `.golangci.yml` `forbidigo` 规则，强制检查手写 Go 中文注释（`zh-comments`）、禁止直调 `pgx*.ParseConfig` 泄露 DSN、校验 `sqlc.yaml` 私有目录布局（`sqlc-internal-out`）、校验 `depguard` 根目录通配（`depguard-root-glob`）及清理对外规范/模板中的旧 Java 栈残留（`no-stale-java-refs`），并在 `AGENTS.md` 维护规则与执行手段对照表。
 - **前端工作区迁入**：迁入 Vue 3 + Module Federation 前端工作区（`apps/shell`、`apps/demo-sub-app`、`@crane199709/sdk`、`@crane199709/ui`、`@crane199709/sub-app-kit`）及 `docs/standards/sub-app.md`。
 - **OpenAPI 3.1 客户端生成流水线**：在 `@crane199709/sdk` 新增 `pnpm generate:openapi` / `pnpm check:openapi`（基于 `openapi-typescript` + `openapi-fetch`），由后端 OpenAPI 3.1 规范自动生成强类型定义与客户端，禁止手写业务接口 DTO。
 - **现代 REST 统一请求客户端**：新增 `createApiClient` / `createForgeApiClient`、`parseProblemDetails` 与 `readTraceId`，原生支持直出资源 JSON、`204 No Content`、扩展 RFC 9457 Problem Details（`application/problem+json`）解包与 `X-Trace-Id` 提取。

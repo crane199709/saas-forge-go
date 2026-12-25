@@ -25,7 +25,23 @@
 - **迁移与表注释**：数据库迁移使用 `goose` 并以 `embed.FS` 嵌入二进制，启动时使用独立迁移账号执行。所有 `CREATE TABLE` 必须使用 `COMMENT ON` 写明表和全部字段（含通用列）的中文描述，`ADD COLUMN` 写明新增字段中文描述；分区子表只注释父表。
 - **多租户隔离与标准列**：租户业务表启用 `ENABLE/FORCE ROW LEVEL SECURITY`，迁移账号与应用运行账号分离且均无 `BYPASSRLS`；租户作用域访问必须经由 SDK `TenantTx` 在事务内执行 `set_config('app.current_tenant_id', ..., true)`。主键使用应用侧 UUIDv7；标准实体表统一带 `created_at`/`updated_at`/`created_by`/`updated_by`/`deleted`（`boolean`），删除一律逻辑删除，唯一性只使用 `WHERE NOT deleted` 的部分唯一索引；`sqlc` 与手写 SQL 显式维护标准列与 `NOT deleted`（文件治理引用查询等显式业务例外除外）。
 - **ABAC 数据权限**：保留自研 JSON 表达式树与 PostgreSQL `ltree` 部门树；业务列表查询须显式调用 SDK ABAC 编译器生成参数化 SQL 谓词，并配合内存求值器完成单对象校验，双执行器须有测试保证语义一致。
-- **配置、日志与注释**：采用强类型结构化配置，随环境变化的地址、连接串与密钥不在代码中设默认值，漏配须启动失败。日志统一使用 `log/slog`（结构化 JSON）并通过 SDK 脱敏，禁止在日志、错误详情中输出凭证或敏感字段原值。注释解释「为什么」，SDK 导出 API 与 `sqlc` 查询须有清晰文档注释。
+- **配置、日志与注释**：采用强类型结构化配置，随环境变化的地址、连接串与密钥不在代码中设默认值，漏配须启动失败。日志统一使用 `log/slog`（结构化 JSON）并通过 SDK 脱敏，禁止在日志、错误详情中输出凭证或敏感字段原值（禁止直接调用 `pgx.ParseConfig` / `pgxpool.ParseConfig`，统一经 `sdk/db.OpenPool` / `sdk/db.Migrate` 脱敏解析）。手写 Go 注释一律使用中文，解释「为什么」并在关键代码处补充说明；SDK 导出 API 与 `sqlc` 查询须有清晰文档注释。
+
+## 规则与强制执行手段对照表
+
+所有本地与 CI 门禁统一经 `make lint`（含 `make check-guards`）、`make check-sdk-deps`、`make sqlc-verify` 与 `scripts/verify-baseline.sh` 执行。确需行级豁免时，须在违规行标注 `reason`、`expires`（`YYYY-MM-DD`）与 `approved` 三要素（例如 `// repoguard:allow <rule> reason="..." expires="YYYY-MM-DD" approved="..."` 或带原因/有效期的 `//nolint:<linter>`）。
+
+| 规则 | 强制层级 | 强制执行手段 |
+| :--- | :--- | :--- |
+| Go 源码注释必须使用中文（跳过生成文件与工具指令） | Lint / CI | `scripts/repoguard`（`zh-comments`），接入 `make check-guards` / `make lint` |
+| 禁止直接调用 `pgx.ParseConfig` / `pgxpool.ParseConfig` 泄露含密码 DSN | 架构 + Lint | `sdk/db/dsn.go` 单一脱敏封装 + `.golangci.yml` `forbidigo` + `sdk/db/db_test.go` |
+| 功能包 `sqlcgen` 须隐藏于 `<feature>/internal/sqlcgen` | 架构 + Lint | Go 编译器 `internal/` 可见性 + `scripts/repoguard`（`sqlc-internal-out`） |
+| 模块/SDK 依赖边界与禁用栈（ORM、Nacos、RocketMQ） | 架构 + Lint | `make check-sdk-deps` + `.golangci.yml` `depguard` + `scripts/repoguard`（`depguard-root-glob`） |
+| 规范文档与脚手架模板禁止残留旧 Java 栈/旧仓库引用 | Lint / CI | `scripts/repoguard`（`no-stale-java-refs`），接入 `make check-guards` / `make lint` |
+| `sqlc` 查询与 Schema 契约同步 | 契约检查 | `make sqlc-verify`（`sqlc compile` + `sqlc diff`） |
+| 租户事务回滚与共享刷新脱离单请求取消（`context.WithoutCancel`） | 架构 + 测试 + 约定 | 事务回滚由 `sdk/db.WithTenantTx` 统一收口；共享缓存刷新等语义场景由单测与代码评审把关 |
+| `FORCE RLS` 多租户隔离、日志脱敏、RFC 9457、OpenAPI 3.1 生成 | 架构 + 测试 | `sdk/*` 集成/单元测试（`go test -race`）+ `frontend` `pnpm check:openapi` |
+| 关键代码处写清「为什么」与领域词汇符合 `GLOSSARY.md` | 人工判断 | 本文件与 `GLOSSARY.md`（静态工具无法衡量注释质量与语境贴合度） |
 
 ## 前端界面与契约同步
 
