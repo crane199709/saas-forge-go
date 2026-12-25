@@ -204,3 +204,43 @@ func TestCheckNoStaleJavaRefs_RejectsRealPastMigratedStandards(t *testing.T) {
 		t.Fatalf("expected 3 violations, got %d: %v", len(violations), violations)
 	}
 }
+
+// TestCheckGoWorkAllModules_RejectsUnregisteredSubmodule 复现拆分 sdk/testkit 子模块时漏登记 go.work
+// 或保留悬空 use 条目的真实错误场景，验证 gowork-all-modules 守卫能够准确拦截。
+func TestCheckGoWorkAllModules_RejectsUnregisteredSubmodule(t *testing.T) {
+	dir := t.TempDir()
+	for _, rel := range []string{"go.mod", "sdk/go.mod", "sdk/testkit/go.mod"} {
+		full := filepath.Join(dir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte("module example.com/test\n\ngo 1.27\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// 故意漏写 ./sdk/testkit 并多写一个不存在的 ./ghost-mod。
+	badWork := `go 1.27
+
+use (
+	.
+	./sdk
+	./ghost-mod
+)
+`
+	if err := os.WriteFile(filepath.Join(dir, "go.work"), []byte(badWork), 0o600); err != nil {
+		t.Fatalf("write go.work: %v", err)
+	}
+
+	violations, err := checkGoWorkAllModules(dir)
+	if err != nil {
+		t.Fatalf("checkGoWorkAllModules error: %v", err)
+	}
+	if len(violations) != 2 {
+		t.Fatalf("expected 2 violations (missing sdk/testkit + dangling ghost-mod), got %d: %v", len(violations), violations)
+	}
+	joined := violations[0].Message + "\n" + violations[1].Message
+	if !strings.Contains(joined, "./sdk/testkit") || !strings.Contains(joined, "ghost-mod") {
+		t.Errorf("unexpected violation messages:\n%s", joined)
+	}
+}

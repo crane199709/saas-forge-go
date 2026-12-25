@@ -84,6 +84,13 @@ func run(root string, now time.Time, stdout, stderr io.Writer) error {
 	}
 	all = append(all, vStale...)
 
+	vGoWork, err := checkGoWorkAllModules(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 执行 gowork-all-modules 检查失败: %v\n", err)
+		return err
+	}
+	all = append(all, vGoWork...)
+
 	if len(all) > 0 {
 		slices.SortFunc(all, func(a, b violation) int {
 			return cmp.Or(
@@ -487,4 +494,126 @@ func checkNoStaleJavaRefs(root string) ([]violation, error) {
 		}
 	}
 	return violations, nil
+}
+
+// checkGoWorkAllModules 校验仓库内所有 go.mod 均已在根目录 go.work 的 use 列表中登记，
+// 且 go.work 引用的每个目录均存在有效 go.mod。
+// Makefile 会以 go.work 为单一事实来源自动遍历子模块执行 build/lint/test，本守卫防止新拆出的子模块漏登导致门禁失明。
+func checkGoWorkAllModules(root string) ([]violation, error) {
+	workPath := filepath.Join(root, "go.work")
+	raw, err := os.ReadFile(workPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 go.work 失败: %w", err)
+	}
+
+	usedDirs := parseGoWorkUseDirs(string(raw))
+	modDirs := make(map[string]bool)
+
+	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if shouldSkipDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "go.mod" {
+			return nil
+		}
+		dir := filepath.Dir(path)
+		rel, relErr := filepath.Rel(root, dir)
+		if relErr != nil {
+			return relErr
+		}
+		modDirs[normalizeWorkDir(rel)] = true
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var violations []violation
+	for modDir := range modDirs {
+		if !usedDirs[modDir] {
+			entry := modDir
+			if entry != "." {
+				entry = "./" + entry
+			}
+			violations = append(violations, violation{
+				File: "go.work",
+				Rule: "gowork-all-modules",
+				Message: fmt.Sprintf(
+					"发现未纳入 go.work 的 Go 模块 %q；请将其加入 go.work 的 use 列表（%s），使其自动纳入 Makefile 多模块 build/lint/test 门禁",
+					modDir+"/go.mod", entry,
+				),
+			})
+		}
+	}
+	for usedDir := range usedDirs {
+		if !modDirs[usedDir] {
+			violations = append(violations, violation{
+				File:    "go.work",
+				Rule:    "gowork-all-modules",
+				Message: fmt.Sprintf("go.work 声明了目录 %q，但未找到对应的 go.mod；请移除无效条目或补齐模块定义", usedDir),
+			})
+		}
+	}
+	return violations, nil
+}
+
+// parseGoWorkUseDirs 解析 go.work 中的单行 use 与多行 use (...) 块，返回归一化后的相对目录集合。
+func parseGoWorkUseDirs(content string) map[string]bool {
+	dirs := make(map[string]bool)
+	inUseBlock := false
+	for _, rawLine := range strings.Split(content, "\n") {
+		if idx := strings.Index(rawLine, "//"); idx >= 0 {
+			rawLine = rawLine[:idx]
+		}
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		if inUseBlock {
+			if line == ")" {
+				inUseBlock = false
+				continue
+			}
+			if fields := strings.Fields(line); len(fields) > 0 {
+				dirs[normalizeWorkDir(strings.Trim(fields[0], `"`))] = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "use") {
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "use"))
+			if rest == "(" {
+				inUseBlock = true
+				continue
+			}
+			if strings.HasPrefix(rest, "(") && strings.HasSuffix(rest, ")") {
+				inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(rest, "("), ")"))
+				if inner != "" {
+					dirs[normalizeWorkDir(strings.Trim(inner, `"`))] = true
+				}
+				continue
+			}
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				dirs[normalizeWorkDir(strings.Trim(fields[0], `"`))] = true
+			}
+		}
+	}
+	return dirs
+}
+
+func normalizeWorkDir(raw string) string {
+	cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(raw)))
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" {
+		return "."
+	}
+	return cleaned
 }

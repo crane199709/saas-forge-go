@@ -1,5 +1,8 @@
 SHELL := /usr/bin/env bash
 COMPOSE_FILE := deploy/docker-compose.yml
+# 从根目录 go.work 动态派生全部非根 Go 子模块，作为 build/lint/test 的单一事实来源，
+# 新增子模块时只需登记到 go.work（由 repoguard gowork-all-modules 守卫），无需手工同步多处 Makefile 目标。
+GO_SUBMODULES := $(shell go work edit -json | sed -n 's/.*"DiskPath": "\(.*\)".*/\1/p' | grep -v '^\.$$')
 
 .PHONY: infra-up infra-down infra-reset build check-sdk-deps check-guards lint sqlc-generate sqlc-verify test verify-baseline
 
@@ -15,8 +18,10 @@ infra-reset:
 
 build:
 	go build ./...
-	cd sdk && GOWORK=off go build ./...
-	cd sdk/testkit && GOWORK=off go build ./...
+	@set -euo pipefail; for mod in $(GO_SUBMODULES); do \
+		echo "==> Building $$mod (GOWORK=off)"; \
+		(cd "$$mod" && GOWORK=off go build ./...); \
+	done
 
 check-sdk-deps:
 	@echo "==> Checking SDK standalone build and dependency isolation"
@@ -43,8 +48,10 @@ check-guards:
 
 lint: check-guards
 	golangci-lint run ./...
-	cd sdk && GOWORK=off golangci-lint run --config ../.golangci.yml ./...
-	cd sdk/testkit && GOWORK=off golangci-lint run --config ../../.golangci.yml ./...
+	@set -euo pipefail; for mod in $(GO_SUBMODULES); do \
+		echo "==> Linting $$mod (GOWORK=off)"; \
+		(cd "$$mod" && GOWORK=off golangci-lint run --config "$(CURDIR)/.golangci.yml" ./...); \
+	done
 
 sqlc-generate:
 	sqlc generate
@@ -56,8 +63,10 @@ sqlc-verify:
 
 test:
 	go test -race ./...
-	cd sdk && GOWORK=off go test -race ./...
-	cd sdk/testkit && GOWORK=off go test -race ./...
+	@set -euo pipefail; for mod in $(GO_SUBMODULES); do \
+		echo "==> Testing $$mod (GOWORK=off)"; \
+		(cd "$$mod" && GOWORK=off go test -race ./...); \
+	done
 
 verify-baseline:
 	./scripts/verify-baseline.sh
