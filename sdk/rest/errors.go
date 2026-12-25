@@ -24,9 +24,11 @@ const (
 	DefaultLocale = "zh-CN"
 
 	// 平台预置的标准错误码（Error Code），遵循「<领域>.<原因>」点分命名规范。
-	CodeSystemError         = "system.error"
-	CodeSystemInternal      = "system.internal_error"
-	CodeRequestBadRequest   = "request.bad_request"
+	CodeSystemError                = "system.error"
+	CodeSystemInternal             = "system.internal_error"
+	CodeSystemUnavailable          = "system.unavailable"
+	CodeGatewayUpstreamUnavailable = "gateway.upstream_unavailable"
+	CodeRequestBadRequest          = "request.bad_request"
 	CodeRequestMethod       = "request.method_not_allowed"
 	CodeRequestUnsupported  = "request.unsupported_media_type"
 	CodeValidationFailed    = "validation.failed"
@@ -267,6 +269,14 @@ func DefaultCatalog() *Catalog {
 		c.Register(CodeSystemInternal, map[string]string{
 			"zh-CN": "服务暂时不可用，请稍后重试",
 			"en":    "Service is temporarily unavailable, please try again later",
+		})
+		c.Register(CodeSystemUnavailable, map[string]string{
+			"zh-CN": "服务暂时不可用，请稍后重试",
+			"en":    "Service is temporarily unavailable, please try again later",
+		})
+		c.Register(CodeGatewayUpstreamUnavailable, map[string]string{
+			"zh-CN": "上游服务暂时不可用，请稍后重试",
+			"en":    "Upstream service is temporarily unavailable, please try again later",
 		})
 		c.Register(CodeRequestBadRequest, map[string]string{
 			"zh-CN": "请求格式不正确，请检查后重试",
@@ -549,6 +559,10 @@ func defaultCodeForStatus(status int) string {
 		return CodeValidationFailed
 	case http.StatusTooManyRequests:
 		return CodeRateLimitExceeded
+	case http.StatusBadGateway:
+		return CodeGatewayUpstreamUnavailable
+	case http.StatusServiceUnavailable:
+		return CodeSystemUnavailable
 	default:
 		if status >= http.StatusInternalServerError {
 			return CodeSystemInternal

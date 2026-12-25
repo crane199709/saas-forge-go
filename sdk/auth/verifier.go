@@ -29,6 +29,7 @@ const (
 	ClaimMembershipID      = "membership_id"
 	ClaimMembershipVersion = "membership_version"
 	ClaimOperatorID        = "operator_id"
+	ClaimOperatorVersion   = "operator_version"
 	ClaimSessionID         = "sid"
 
 	defaultRefreshInterval    = 5 * time.Minute  // JWKS 正常缓存有效期
@@ -404,6 +405,7 @@ func buildPrincipal(expectedRealm authctx.Realm, tok jwt.Token) (authctx.Princip
 		if p.OperatorID == "" {
 			p.OperatorID = p.Subject
 		}
+		p.OperatorVersion = int64Claim(tok, ClaimOperatorVersion)
 	}
 
 	return p, nil

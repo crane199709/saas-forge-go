@@ -1,0 +1,32 @@
+# forge-gateway 主配置示例（敏感密钥与环境地址建议通过环境变量注入，代码中不设默认值）。
+server:
+  listen_addr: ":8080"
+  read_header_timeout: 10s
+  idle_timeout: 120s
+  shutdown_timeout: 15s
+
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+
+auth:
+  tenant:
+    issuer: "http://localhost:8080/iam"
+    jwks_url: "http://forge-core:8101/iam/oauth2/jwks"
+  platform:
+    issuer: "http://localhost:8080/platform"
+    jwks_url: "http://forge-core:8101/platform/oauth2/jwks"
+
+rate_limit:
+  default_qps: 100
+  window: 1s
+
+openapi:
+  title: "SaaS Forge API"
+  version: "1.0.0"
+  cache_ttl: 30s
+  fetch_timeout: 3s
+
+routes_file: "./deploy/forge-gateway.routes.example.yaml"
+reload_interval: 2s
+log_level: "info"

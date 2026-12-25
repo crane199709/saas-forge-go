@@ -1,0 +1,41 @@
+# forge-gateway 声明式路由与显式匿名路径白名单示例（支持文件变更轮询与 SIGHUP 零中断热重载）。
+# 未声明在 anonymous_paths 中的路径一律默认要求有效认证；所有 /internal/v1/** 外部访问一律阻断。
+services:
+  - prefix: /iam
+    upstream: http://forge-core:8101
+    realm: tenant
+    openapi_path: /openapi.json
+    anonymous_paths:
+      - methods: [GET]
+        path: /iam/.well-known/**
+      - methods: [GET]
+        path: /iam/oauth2/authorize
+      - methods: [GET]
+        path: /iam/oauth2/jwks
+      - methods: [POST]
+        path: /iam/v1/auth/login
+      - methods: [POST]
+        path: /iam/v1/auth/exchange
+      - methods: [POST]
+        path: /iam/v1/auth/refresh
+
+  - prefix: /platform
+    upstream: http://forge-core:8101
+    realm: platform
+    openapi_path: /openapi.json
+    anonymous_paths:
+      - methods: [GET]
+        path: /platform/.well-known/**
+      - methods: [GET]
+        path: /platform/oauth2/jwks
+      - methods: [POST]
+        path: /platform/v1/auth/login
+      - methods: [POST]
+        path: /platform/v1/auth/exchange
+      - methods: [POST]
+        path: /platform/v1/auth/refresh
+
+  - prefix: /demo
+    upstream: http://demo-service:8102
+    realm: tenant
+    openapi_path: /openapi.json

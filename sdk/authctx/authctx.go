@@ -28,6 +28,7 @@ type Principal struct {
 	MembershipVersion int64  // Membership 版本号，用于网关经 Redis 校验令牌即时失效
 	ActiveTenantID    string // 当前租户（Active Tenant）ID，仅 Tenant Realm 有值
 	OperatorID        string // 平台运营人员（Operator）ID，仅 Platform Realm 有值
+	OperatorVersion   int64  // Operator 版本号，用于网关经 Redis 校验平台令牌即时失效
 	SessionID         string // 会话 ID（sid）
 	TokenID           string // 令牌唯一 ID（jti）
 }
