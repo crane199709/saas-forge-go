@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -117,13 +116,8 @@ func New(opts Options) (*Gateway, error) {
 	transport := opts.Transport
 	var ownedTransport *http.Transport
 	if transport == nil {
-		// 优先克隆默认 *http.Transport 以在热重载路由快照时复用连接池；
-		// 若全局 http.DefaultTransport 已被替换为自定义 RoundTripper，则回退到带完整超时与连接池保护的新建 Transport。
-		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
-			ownedTransport = base.Clone()
-		} else {
-			ownedTransport = newFallbackTransport()
-		}
+		// 使用 SDK 统一收口的 CloneDefaultTransport，在热重载路由快照时复用独立连接池并具备完整超时保护。
+		ownedTransport = rest.CloneDefaultTransport()
 		transport = ownedTransport
 	}
 	httpClient := opts.HTTPClient
@@ -561,24 +555,6 @@ func (s *compiledService) isAnonymous(method, cleanPath string) bool {
 		}
 	}
 	return false
-}
-
-// newFallbackTransport 构造与标准库 http.DefaultTransport 对等的独立连接池与超时默认值，
-// 避免裸 &http.Transport{} 缺失拨号/TLS 握手超时与空闲连接回收。
-func newFallbackTransport() *http.Transport {
-	dialer := &net.Dialer{
-		Timeout:   30 * time.Second,
-		KeepAlive: 30 * time.Second,
-	}
-	return &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		DialContext:           dialer.DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	}
 }
 
 func stripSecurityHeaders(h http.Header) {

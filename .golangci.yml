@@ -27,6 +27,12 @@ linters:
         - pattern: '^pgxpool\.ParseConfig$'
           pkg: '^github\.com/jackc/pgx/v5/pgxpool$'
           msg: '禁止直接调用 pgxpool.ParseConfig（*pgconn.ParseConfigError 会泄露含密码的原始 DSN）；请改用 sdk/db.OpenPool 或 sdk/db/dsn.go 中的脱敏封装'
+        - pattern: '^http\.DefaultClient$'
+          pkg: '^net/http$'
+          msg: '禁止在生产代码中直接使用无超时的 http.DefaultClient；请显式构造带 Timeout 的 &http.Client{} 并配合 sdk/rest.CloneDefaultTransport()'
+        - pattern: '^http\.DefaultTransport$'
+          pkg: '^net/http$'
+          msg: '禁止在生产代码中直接访问或断言 http.DefaultTransport（非 *http.Transport 时会 panic 或破坏全局共享连接池）；请改用 sdk/rest.CloneDefaultTransport()'
     depguard:
       rules:
         forbidden-stack:
@@ -102,3 +108,7 @@ linters:
       - path: _test\.go
         linters:
           - noctx
+      - path: _test\.go
+        text: 'http\.Default(Client|Transport)'
+        linters:
+          - forbidigo
