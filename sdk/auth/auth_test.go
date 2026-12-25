@@ -334,4 +334,34 @@ func TestMiddleware_VerifiesJWKSWithCacheAndInjectsPrincipalAndTenant(t *testing
 	if rogueRec.Code != http.StatusUnauthorized {
 		t.Fatalf("rogue issuer status = %d, want 401", rogueRec.Code)
 	}
+
+	// 8. Signed token missing exp claim MUST be rejected (never-expiring tokens forbidden)
+	//    and MUST NOT trigger an extra JWKS refresh.
+	hitsBefore := tenantIss.hits.Load()
+	bNoExp := jwt.NewBuilder().
+		Issuer(tenantIss.issuer).
+		Subject("id-100").
+		Claim("realm", "tenant").
+		Claim("tenant_id", "01950000-0000-7000-8000-000000000009")
+	tokNoExp, err := bNoExp.Build()
+	if err != nil {
+		t.Fatalf("build no-exp jwt: %v", err)
+	}
+	tenantIss.mu.RLock()
+	priv := tenantIss.priv
+	tenantIss.mu.RUnlock()
+	rawNoExp, err := jwt.Sign(tokNoExp, jwt.WithKey(jwa.RS256(), priv))
+	if err != nil {
+		t.Fatalf("sign no-exp jwt: %v", err)
+	}
+	noExpReq := httptest.NewRequest(http.MethodGet, "/demo/v1/orders", nil)
+	noExpReq.Header.Set("Authorization", "Bearer "+string(rawNoExp))
+	noExpRec := httptest.NewRecorder()
+	r.ServeHTTP(noExpRec, noExpReq)
+	if noExpRec.Code != http.StatusUnauthorized {
+		t.Fatalf("token missing exp status = %d, want 401", noExpRec.Code)
+	}
+	if hitsAfter := tenantIss.hits.Load(); hitsAfter != hitsBefore {
+		t.Errorf("missing exp claim triggered unnecessary JWKS fetch: before=%d after=%d", hitsBefore, hitsAfter)
+	}
 }

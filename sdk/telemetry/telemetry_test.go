@@ -11,6 +11,9 @@ import (
 	"testing"
 
 	"github.com/crane199709/saas-forge-go/sdk/telemetry"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
@@ -136,5 +139,70 @@ func TestHTTPMiddleware_GeneratesTraceIDWhenMissing(t *testing.T) {
 	got := rec.Header().Get(telemetry.TraceIDHeader)
 	if len(got) != 32 {
 		t.Errorf("X-Trace-Id = %q (len=%d), want 32-hex trace id", got, len(got))
+	}
+}
+
+func TestLogger_RedactsSensitiveGroupsAndKeepsTraceIDAtTopLevelWithGroup(t *testing.T) {
+	exporter := tracetest.NewInMemoryExporter()
+	shutdown, tp, err := telemetry.InitTracing(context.Background(), telemetry.TraceConfig{
+		ServiceName: "group-test",
+		Exporter:    exporter,
+	})
+	if err != nil {
+		t.Fatalf("InitTracing failed: %v", err)
+	}
+	defer func() { _ = shutdown(context.Background()) }()
+
+	var buf bytes.Buffer
+	logger := telemetry.NewLogger(telemetry.LogConfig{
+		Writer:  &buf,
+		Level:   slog.LevelInfo,
+		Service: "group-test",
+	})
+
+	ctx, span := tp.Tracer("test").Start(context.Background(), "op")
+	expectedTraceID := span.SpanContext().TraceID().String()
+
+	logger.WithGroup("http").With("method", "POST").InfoContext(ctx, "request handled",
+		slog.Group("credentials", "value", "super-secret-cred"),
+	)
+	span.End()
+
+	raw := buf.String()
+	if strings.Contains(raw, "super-secret-cred") {
+		t.Fatalf("log output leaked value inside sensitive group: %s", raw)
+	}
+
+	var entry map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &entry); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if entry["trace_id"] != expectedTraceID {
+		t.Errorf("top-level trace_id = %v, want %q; raw=%s", entry["trace_id"], expectedTraceID, raw)
+	}
+	httpGroup, ok := entry["http"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected http group object, got: %#v", entry["http"])
+	}
+	if _, nestedTrace := httpGroup["trace_id"]; nestedTrace {
+		t.Errorf("trace_id must stay top-level, not nested inside http group: %s", raw)
+	}
+}
+
+func TestInjectHTTPHeaders_WorksEvenWithEmptyGlobalPropagator(t *testing.T) {
+	prev := otel.GetTextMapPropagator()
+	otel.SetTextMapPropagator(propagation.NewCompositeTextMapPropagator())
+	defer otel.SetTextMapPropagator(prev)
+
+	tp := sdktrace.NewTracerProvider()
+	defer func() { _ = tp.Shutdown(context.Background()) }()
+
+	ctx, span := tp.Tracer("test").Start(context.Background(), "outbound")
+	defer span.End()
+
+	h := make(http.Header)
+	telemetry.InjectHTTPHeaders(ctx, h)
+	if !strings.Contains(h.Get("Traceparent"), span.SpanContext().TraceID().String()) {
+		t.Fatalf("Traceparent = %q, expected active trace_id", h.Get("Traceparent"))
 	}
 }

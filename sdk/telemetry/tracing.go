@@ -111,7 +111,7 @@ func InjectHTTPHeaders(ctx context.Context, h http.Header) {
 		return
 	}
 	prop := otel.GetTextMapPropagator()
-	if prop == nil {
+	if prop == nil || len(prop.Fields()) == 0 {
 		prop = defaultPropagator()
 	}
 	prop.Inject(ctx, propagation.HeaderCarrier(h))
@@ -193,7 +193,15 @@ func HTTPMiddleware(serviceName string, opts ...HTTPMiddlewareOption) func(http.
 			w.Header().Set(TraceIDHeader, traceID)
 
 			srw := &statusResponseWriter{ResponseWriter: w, status: http.StatusOK}
+			panicked := true
+			defer func() {
+				if panicked {
+					span.SetAttributes(semconv.HTTPResponseStatusCode(http.StatusInternalServerError))
+					span.SetStatus(codes.Error, "handler panic")
+				}
+			}()
 			next.ServeHTTP(srw, r.WithContext(ctx))
+			panicked = false
 
 			span.SetAttributes(semconv.HTTPResponseStatusCode(srw.status))
 			if srw.status >= http.StatusInternalServerError {

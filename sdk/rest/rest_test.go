@@ -324,3 +324,60 @@ func TestREST_ExportsStandardOpenAPI31Spec(t *testing.T) {
 		t.Errorf("404 code = %q, want %q", nfProb.Code, rest.CodeResourceNotFound)
 	}
 }
+
+func TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive(t *testing.T) {
+	// 1. WriteProblem must not panic when r == nil && catalog == nil, and must preserve *ProblemDetails.
+	recNil := httptest.NewRecorder()
+	rest.WriteProblem(recNil, nil, nil, &rest.ProblemDetails{
+		Status: http.StatusTeapot,
+		Code:   "demo.teapot",
+		Detail: "short and stout",
+	})
+	if recNil.Code != http.StatusTeapot {
+		t.Fatalf("WriteProblem(nil req) status = %d, want 418", recNil.Code)
+	}
+	var pNil rest.ProblemDetails
+	if err := json.Unmarshal(recNil.Body.Bytes(), &pNil); err != nil {
+		t.Fatalf("invalid ProblemDetails JSON: %v", err)
+	}
+	if pNil.Code != "demo.teapot" || pNil.UserTip == "" {
+		t.Errorf("unexpected ProblemDetails: %+v", pNil)
+	}
+
+	// 2. Case-insensitive custom locale matching + q=NaN safety.
+	cat := rest.DefaultCatalog().Clone()
+	cat.Register("demo.tw", map[string]string{
+		"zh-TW": "繁體中文提示",
+		"zh-CN": "简体中文提示",
+	})
+	if got := cat.Resolve("demo.tw", "fr;q=NaN, zh-tw;q=0.8"); got != "繁體中文提示" {
+		t.Errorf("Resolve(zh-tw) = %q, want 繁體中文提示", got)
+	}
+
+	// 3. Handler panic is converted to 500 application/problem+json with X-Trace-Id without leaking panic string.
+	router := chi.NewRouter()
+	_ = rest.NewAPI(router, rest.APIConfig{
+		Title:       "Panic Test API",
+		Version:     "1.0.0",
+		ServiceName: "panic-test",
+	})
+	router.Get("/demo/v1/boom", func(_ http.ResponseWriter, _ *http.Request) {
+		panic("secret-internal-panic-value")
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/demo/v1/boom", nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d, want 500", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/problem+json") {
+		t.Errorf("panic Content-Type = %q, want application/problem+json", ct)
+	}
+	if rec.Header().Get(telemetry.TraceIDHeader) == "" {
+		t.Error("missing X-Trace-Id on panic response")
+	}
+	if strings.Contains(rec.Body.String(), "secret-internal-panic-value") {
+		t.Errorf("panic response leaked panic value: %s", rec.Body.String())
+	}
+}

@@ -119,7 +119,7 @@ func NewVerifier(realms ...RealmConfig) (*Verifier, error) {
 			cachedSet:  rc.StaticSet,
 		}
 		if rc.StaticSet != nil {
-			rv.fetchedAt = time.Now()
+			rv.fetchedAt = rv.now()
 		}
 		byIssuer[rc.Issuer] = rv
 	}
@@ -170,6 +170,13 @@ func (v *Verifier) Verify(ctx context.Context, rawToken string, allowedRealms ..
 	return buildPrincipal(rv.cfg.Realm, tok)
 }
 
+func (rv *realmVerifier) now() time.Time {
+	if rv.cfg.Clock != nil {
+		return rv.cfg.Clock.Now()
+	}
+	return time.Now()
+}
+
 func (rv *realmVerifier) verifyToken(ctx context.Context, rawBytes []byte, kid string) (jwt.Token, error) {
 	keySet, err := rv.getKeySet(ctx, kid, false)
 	if err != nil {
@@ -178,15 +185,16 @@ func (rv *realmVerifier) verifyToken(ctx context.Context, rawBytes []byte, kid s
 
 	tok, err := rv.parseAndVerify(rawBytes, keySet)
 	if err != nil {
-		// Do not refresh JWKS for temporal/claim failures that cannot be fixed by a new key.
+		// Any post-signature claim validation failure (exp, nbf, iat, iss, aud, missing required claims)
+		// cannot be cured by refreshing JWKS.
 		if errors.Is(err, jwt.TokenExpiredError()) {
 			return nil, rest.NewError(http.StatusUnauthorized, rest.CodeAuthExpiredToken, "access token expired").WithCause(err)
 		}
-		if errors.Is(err, jwt.InvalidIssuerError()) {
-			return nil, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "invalid token issuer").WithCause(err)
+		if errors.Is(err, jwt.ValidateError()) {
+			return nil, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "token claim validation failed").WithCause(err)
 		}
 
-		// If the key may have rotated, attempt one rate-limited JWKS refresh and retry.
+		// Key rotation fallback: perform at most one cooldown-guarded JWKS refresh and retry.
 		if rv.cfg.JWKSURL != "" {
 			refreshedSet, refreshErr := rv.getKeySet(ctx, kid, true)
 			if refreshErr == nil && refreshedSet != nil && refreshedSet != keySet {
@@ -208,6 +216,8 @@ func (rv *realmVerifier) parseAndVerify(rawBytes []byte, keySet jwk.Set) (jwt.To
 	opts := []jwt.ParseOption{
 		jwt.WithKeySet(keySet, jws.WithInferAlgorithmFromKey(true)),
 		jwt.WithIssuer(rv.cfg.Issuer),
+		jwt.WithRequiredClaim(jwt.ExpirationKey),
+		jwt.WithRequiredClaim(jwt.SubjectKey),
 		jwt.WithValidate(true),
 	}
 	if rv.cfg.Audience != "" {
@@ -219,59 +229,77 @@ func (rv *realmVerifier) parseAndVerify(rawBytes []byte, keySet jwk.Set) (jwt.To
 	return jwt.Parse(rawBytes, opts...)
 }
 
+type jwksCacheSnapshot struct {
+	set           jwk.Set
+	fresh         bool
+	hasKid        bool
+	canRefreshNow bool
+}
+
+func (rv *realmVerifier) cacheSnapshot(now time.Time, kid string) jwksCacheSnapshot {
+	rv.cacheMu.RLock()
+	defer rv.cacheMu.RUnlock()
+
+	hasKid := true
+	if rv.cachedSet != nil && kid != "" {
+		_, hasKid = rv.cachedSet.LookupKeyID(kid)
+	}
+	return jwksCacheSnapshot{
+		set:           rv.cachedSet,
+		fresh:         rv.cachedSet != nil && now.Sub(rv.fetchedAt) < rv.cfg.RefreshInterval,
+		hasKid:        hasKid,
+		canRefreshNow: rv.lastRefresh.IsZero() || now.Sub(rv.lastRefresh) >= rv.cfg.MinRefreshInterval,
+	}
+}
+
+func (s jwksCacheSnapshot) shouldReturnCached(forceRefresh bool) bool {
+	if s.set == nil {
+		return false
+	}
+	if s.fresh && s.hasKid && !forceRefresh {
+		return true
+	}
+	return !s.canRefreshNow
+}
+
 func (rv *realmVerifier) getKeySet(ctx context.Context, kid string, forceRefresh bool) (jwk.Set, error) {
 	if rv.cfg.JWKSURL == "" {
 		return rv.cfg.StaticSet, nil
 	}
 
-	now := time.Now()
-	rv.cacheMu.RLock()
-	cached := rv.cachedSet
-	fresh := cached != nil && now.Sub(rv.fetchedAt) < rv.cfg.RefreshInterval
-	hasKid := true
-	if cached != nil && kid != "" {
-		_, hasKid = cached.LookupKeyID(kid)
-	}
-	canRefreshNow := now.Sub(rv.lastRefresh) >= rv.cfg.MinRefreshInterval
-	rv.cacheMu.RUnlock()
-
-	if cached != nil && fresh && hasKid && !forceRefresh {
-		return cached, nil
-	}
-	if cached != nil && !canRefreshNow && (forceRefresh || !hasKid) {
-		return cached, nil
+	if snap := rv.cacheSnapshot(rv.now(), kid); snap.shouldReturnCached(forceRefresh) {
+		return snap.set, nil
 	}
 
 	rv.fetchMu.Lock()
 	defer rv.fetchMu.Unlock()
 
 	// Double-check after acquiring fetchMu so concurrent misses coalesce into one HTTP request.
-	now = time.Now()
-	rv.cacheMu.RLock()
-	cached = rv.cachedSet
-	fresh = cached != nil && now.Sub(rv.fetchedAt) < rv.cfg.RefreshInterval
-	hasKid = true
-	if cached != nil && kid != "" {
-		_, hasKid = cached.LookupKeyID(kid)
-	}
-	canRefreshNow = now.Sub(rv.lastRefresh) >= rv.cfg.MinRefreshInterval
-	rv.cacheMu.RUnlock()
-
-	if cached != nil && fresh && hasKid && !forceRefresh {
-		return cached, nil
-	}
-	if cached != nil && !canRefreshNow {
-		return cached, nil
+	if snap := rv.cacheSnapshot(rv.now(), kid); snap.shouldReturnCached(forceRefresh) {
+		return snap.set, nil
 	}
 
-	fetched, err := rv.fetchJWKS(ctx)
+	// Decouple shared JWKS refresh from an individual caller's cancellation so one
+	// aborted request cannot poison the refresh cooldown for other requests.
+	fetchTimeout := rv.httpClient.Timeout
+	if fetchTimeout <= 0 {
+		fetchTimeout = defaultJWKSHTTPTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fetchTimeout)
+	defer cancel()
+
+	fetched, err := rv.fetchJWKS(fetchCtx)
 	rv.cacheMu.Lock()
-	rv.lastRefresh = time.Now()
+	now := rv.now()
 	if err == nil {
 		rv.cachedSet = fetched
-		rv.fetchedAt = rv.lastRefresh
+		rv.fetchedAt = now
+		rv.lastRefresh = now
 		rv.cacheMu.Unlock()
 		return fetched, nil
+	}
+	if !errors.Is(err, context.Canceled) {
+		rv.lastRefresh = now
 	}
 	fallback := rv.cachedSet
 	rv.cacheMu.Unlock()
@@ -333,12 +361,16 @@ func buildPrincipal(expectedRealm authctx.Realm, tok jwt.Token) (authctx.Princip
 	}
 
 	sub, _ := tok.Subject()
+	sub = strings.TrimSpace(sub)
+	if sub == "" {
+		return authctx.Principal{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "missing token subject")
+	}
 	iss, _ := tok.Issuer()
 	jti, _ := tok.JwtID()
 
 	p := authctx.Principal{
 		Realm:     expectedRealm,
-		Subject:   strings.TrimSpace(sub),
+		Subject:   sub,
 		Issuer:    strings.TrimSpace(iss),
 		SessionID: stringClaim(tok, ClaimSessionID),
 		TokenID:   strings.TrimSpace(jti),

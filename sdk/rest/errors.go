@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -303,7 +304,7 @@ func DefaultCatalog() *Catalog {
 			"en":    "Your session has expired, please sign in again",
 		})
 		c.Register(CodeAuthRealmMismatch, map[string]string{
-			"zh-CN": "当前账号无权访问该域接口",
+			"zh-CN": "当前身份无权访问该域接口",
 			"en":    "Your account realm cannot access this endpoint",
 		})
 		c.Register(CodeAuthForbidden, map[string]string{
@@ -351,16 +352,18 @@ func CatalogFrom(ctx context.Context) *Catalog {
 // WriteProblem writes an extended RFC 9457 Problem Details response directly
 // from net/http middleware or chi handlers (outside huma operations).
 func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err error) {
-	if catalog == nil {
-		catalog = CatalogFrom(r.Context())
-	}
 	acceptLang := ""
 	instance := ""
 	ctx := context.Background()
 	if r != nil {
 		ctx = r.Context()
 		acceptLang = r.Header.Get("Accept-Language")
-		instance = r.URL.Path
+		if r.URL != nil {
+			instance = r.URL.Path
+		}
+	}
+	if catalog == nil {
+		catalog = CatalogFrom(ctx)
 	}
 
 	var headers http.Header
@@ -394,6 +397,37 @@ func buildProblem(
 		catalog = DefaultCatalog()
 	}
 	traceID := telemetry.TraceIDFromContext(ctx)
+
+	// Preserve pre-built *ProblemDetails when passed directly to WriteProblem.
+	for _, err := range errs {
+		var existing *ProblemDetails
+		if errors.As(err, &existing) && existing != nil {
+			cp := *existing
+			if cp.Status == 0 {
+				cp.Status = status
+			}
+			if cp.Status == 0 {
+				cp.Status = http.StatusInternalServerError
+			}
+			if cp.Title == "" {
+				cp.Title = http.StatusText(cp.Status)
+			}
+			if cp.Code == "" {
+				cp.Code = defaultCodeForStatus(cp.Status)
+			}
+			if cp.Instance == "" {
+				cp.Instance = instance
+			}
+			if cp.TraceID == "" {
+				cp.TraceID = traceID
+			}
+			if cp.UserTip == "" {
+				cp.UserTip = catalog.Resolve(cp.Code, acceptLang)
+			}
+			cp.Errors = localizeFieldErrors(cp.Errors, catalog, acceptLang)
+			return &cp
+		}
+	}
 
 	// Unwrap structured *rest.Error if present.
 	for _, err := range errs {
@@ -549,7 +583,7 @@ func parseAcceptLanguage(header string) []string {
 				}
 			}
 		}
-		if tag == "" || tag == "*" || q <= 0 {
+		if tag == "" || tag == "*" || math.IsNaN(q) || math.IsInf(q, 0) || q <= 0 {
 			continue
 		}
 		prefs = append(prefs, langPref{tag: tag, q: q, order: i})
@@ -568,47 +602,29 @@ func parseAcceptLanguage(header string) []string {
 }
 
 func lookupLocale(m map[string]string, rawTag string) (string, bool) {
-	if exact := normalizeLocaleKey(rawTag); exact != "" {
-		if tip, ok := m[exact]; ok {
+	if norm := normalizeLocaleKey(rawTag); norm != "" {
+		if tip, ok := m[norm]; ok {
 			return tip, true
 		}
-	}
-	canon := canonicalLocale(rawTag)
-	if canon != "" {
-		if tip, ok := m[canon]; ok {
-			return tip, true
-		}
-	}
-	if idx := strings.IndexByte(rawTag, '-'); idx > 0 {
-		base := strings.ToLower(rawTag[:idx])
-		if tip, ok := m[base]; ok {
-			return tip, true
+		if idx := strings.IndexByte(norm, '-'); idx > 0 {
+			if tip, ok := m[normalizeLocaleKey(norm[:idx])]; ok {
+				return tip, true
+			}
 		}
 	}
 	return "", false
 }
 
+// normalizeLocaleKey maps BCP-47 tags to a single canonical key so Register
+// and Accept-Language lookup always match case-insensitively.
 func normalizeLocaleKey(tag string) string {
-	tag = strings.TrimSpace(strings.ReplaceAll(tag, "_", "-"))
-	if tag == "" {
+	lower := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(tag, "_", "-")))
+	if lower == "" {
 		return ""
 	}
-	lower := strings.ToLower(tag)
-	switch lower {
-	case "zh", "zh-cn", "zh-hans", "zh-hans-cn", "zh-sg":
-		return "zh-CN"
-	case "en", "en-us", "en-gb":
-		return "en"
-	default:
-		return tag
-	}
-}
-
-func canonicalLocale(tag string) string {
-	lower := strings.ToLower(strings.TrimSpace(strings.ReplaceAll(tag, "_", "-")))
 	switch {
-	case lower == "zh" || strings.HasPrefix(lower, "zh-cn") || strings.HasPrefix(lower, "zh-hans"):
-		return "zh-CN"
+	case lower == "zh" || lower == "zh-cn" || lower == "zh-sg" || strings.HasPrefix(lower, "zh-hans"):
+		return DefaultLocale
 	case lower == "en" || strings.HasPrefix(lower, "en-"):
 		return "en"
 	default:

@@ -48,7 +48,8 @@ func Migrate(ctx context.Context, cfg MigrateConfig) ([]*goose.MigrationResult, 
 
 	pgxCfg, err := pgx.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("db: parse migrator DSN: %w", err)
+		// Do not wrap *pgconn.ParseConfigError directly because it embeds the raw DSN.
+		return nil, errors.New("db: invalid migrator DSN format")
 	}
 
 	sqlDB := stdlib.OpenDB(*pgxCfg)

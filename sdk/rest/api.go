@@ -3,6 +3,7 @@ package rest
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"sync"
 
@@ -38,6 +39,7 @@ type APIConfig struct {
 	OpenAPIPath    string
 	DocsPath       string
 	Catalog        *Catalog
+	Logger         *slog.Logger
 	TracerProvider trace.TracerProvider
 	DisableTracing bool
 }
@@ -83,6 +85,29 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 	router.Use(func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			next.ServeHTTP(w, r.WithContext(WithCatalog(r.Context(), catalog)))
+		})
+	})
+
+	// Recover from handler panics inside the tracing span and emit a safe
+	// RFC 9457 Problem Details response with X-Trace-Id instead of plain text.
+	router.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					if rec == http.ErrAbortHandler {
+						panic(rec)
+					}
+					if cfg.Logger != nil {
+						cfg.Logger.ErrorContext(r.Context(), "http handler panic recovered", "path", r.URL.Path, "method", r.Method)
+					}
+					WriteProblem(w, r, catalog, NewError(
+						http.StatusInternalServerError,
+						CodeSystemInternal,
+						"internal server error",
+					))
+				}
+			}()
+			next.ServeHTTP(w, r)
 		})
 	})
 

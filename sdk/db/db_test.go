@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -81,6 +82,30 @@ func TestWithTenantTx_RejectsMissingOrInvalidActiveTenantBeforeDB(t *testing.T) 
 		return nil
 	}); !errors.Is(err, db.ErrInvalidActiveTenant) {
 		t.Fatalf("expected ErrInvalidActiveTenant, got: %v", err)
+	}
+}
+
+func TestDSNParseErrors_DoNotLeakCredentials(t *testing.T) {
+	malformedDSN := "postgres://admin:super_secret_pw%ZZ@localhost:5432/app"
+
+	_, err := db.OpenPool(context.Background(), db.PoolConfig{DSN: malformedDSN})
+	if err == nil {
+		t.Fatal("expected OpenPool to fail on malformed DSN")
+	}
+	if strings.Contains(err.Error(), "super_secret_pw") {
+		t.Fatalf("OpenPool error leaked DSN password: %v", err)
+	}
+
+	_, err = db.Migrate(context.Background(), db.MigrateConfig{
+		MigratorDSN:  malformedDSN,
+		MigrationsFS: testMigrationsFS,
+		Dir:          "testdata/migrations",
+	})
+	if err == nil {
+		t.Fatal("expected Migrate to fail on malformed DSN")
+	}
+	if strings.Contains(err.Error(), "super_secret_pw") {
+		t.Fatalf("Migrate error leaked DSN password: %v", err)
 	}
 }
 

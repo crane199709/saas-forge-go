@@ -47,7 +47,8 @@ func OpenPool(ctx context.Context, cfg PoolConfig) (*pgxpool.Pool, error) {
 	}
 	poolCfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("db: parse pool DSN: %w", err)
+		// Do not wrap *pgconn.ParseConfigError directly because it embeds the raw DSN.
+		return nil, errors.New("db: invalid pool DSN format")
 	}
 	if cfg.MaxConns > 0 {
 		poolCfg.MaxConns = cfg.MaxConns
@@ -115,7 +116,9 @@ func WithTenantTxOptions(
 	committed := false
 	defer func() {
 		if !committed {
-			_ = tx.Rollback(ctx)
+			rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			_ = tx.Rollback(rbCtx)
 		}
 	}()
 

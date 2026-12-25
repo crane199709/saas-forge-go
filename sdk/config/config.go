@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"os"
 	"reflect"
 	"strconv"
@@ -145,23 +144,27 @@ func Load[T any](opts ...Option) (T, error) {
 		}
 	}
 
+	// Track YAML paths explicitly present in source documents so explicit zero
+	// values (false, 0, 0s) are preserved instead of overwritten by default tags.
+	yamlPresent := make(map[string]bool)
+
 	for _, path := range options.yamlFiles {
 		data, err := os.ReadFile(path)
 		if err != nil {
 			return cfg, fmt.Errorf("config: read yaml file %q: %w", path, err)
 		}
-		if err := decodeYAMLStrict(data, &cfg, path); err != nil {
+		if err := decodeYAMLStrict(data, &cfg, path, yamlPresent); err != nil {
 			return cfg, err
 		}
 	}
 	for i, data := range options.yamlBytes {
-		if err := decodeYAMLStrict(data, &cfg, fmt.Sprintf("inline#%d", i+1)); err != nil {
+		if err := decodeYAMLStrict(data, &cfg, fmt.Sprintf("inline#%d", i+1), yamlPresent); err != nil {
 			return cfg, err
 		}
 	}
 
 	var errs []error
-	bindStruct(rv, "", options, &errs)
+	bindStruct(rv, "", "", yamlPresent, options, &errs)
 	validateStruct(rv, "", &errs)
 
 	if len(errs) > 0 {
@@ -179,10 +182,16 @@ func MustLoad[T any](opts ...Option) T {
 	return cfg
 }
 
-func decodeYAMLStrict(data []byte, target any, source string) error {
+func decodeYAMLStrict(data []byte, target any, source string, present map[string]bool) error {
 	if len(bytes.TrimSpace(data)) == 0 {
 		return nil
 	}
+	var root yaml.Node
+	if err := yaml.Unmarshal(data, &root); err != nil {
+		return fmt.Errorf("config: decode yaml (%s): %w", source, err)
+	}
+	collectYAMLPaths(&root, "", present)
+
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
 	if err := dec.Decode(target); err != nil && !errors.Is(err, io.EOF) {
@@ -191,13 +200,46 @@ func decodeYAMLStrict(data []byte, target any, source string) error {
 	return nil
 }
 
+func collectYAMLPaths(node *yaml.Node, prefix string, present map[string]bool) {
+	if node == nil {
+		return
+	}
+	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
+		collectYAMLPaths(node.Content[0], prefix, present)
+		return
+	}
+	if node.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i].Value
+		v := node.Content[i+1]
+		path := k
+		if prefix != "" {
+			path = prefix + "." + k
+		}
+		if v.Tag != "!!null" {
+			present[path] = true
+		}
+		if v.Kind == yaml.MappingNode {
+			collectYAMLPaths(v, path, present)
+		}
+	}
+}
+
 var (
 	secretType   = reflect.TypeFor[Secret]()
 	durationType = reflect.TypeFor[time.Duration]()
-	urlPtrType   = reflect.TypeFor[*url.URL]()
 )
 
-func bindStruct(rv reflect.Value, pathPrefix string, opts *loadOptions, errs *[]error) {
+func bindStruct(
+	rv reflect.Value,
+	fieldPrefix string,
+	yamlPrefix string,
+	yamlPresent map[string]bool,
+	opts *loadOptions,
+	errs *[]error,
+) {
 	rt := rv.Type()
 	for i := range rt.NumField() {
 		sf := rt.Field(i)
@@ -206,8 +248,14 @@ func bindStruct(rv reflect.Value, pathPrefix string, opts *loadOptions, errs *[]
 		}
 		fv := rv.Field(i)
 		fieldPath := sf.Name
-		if pathPrefix != "" {
-			fieldPath = pathPrefix + "." + sf.Name
+		if fieldPrefix != "" {
+			fieldPath = fieldPrefix + "." + sf.Name
+		}
+
+		yKey := yamlFieldName(sf)
+		yPath := yKey
+		if yamlPrefix != "" && yKey != "" {
+			yPath = yamlPrefix + "." + yKey
 		}
 
 		envKey := strings.TrimSpace(sf.Tag.Get("env"))
@@ -229,33 +277,43 @@ func bindStruct(rv reflect.Value, pathPrefix string, opts *loadOptions, errs *[]
 
 		// Recurse into nested structs (excluding special scalar types).
 		if isNestedStruct(fv.Type()) {
-			bindStruct(fv, fieldPath, opts, errs)
+			bindStruct(fv, fieldPath, yPath, yamlPresent, opts, errs)
 			continue
 		}
 		if fv.Kind() == reflect.Pointer && isNestedStruct(fv.Type().Elem()) {
 			if fv.IsNil() {
-				if required {
-					*errs = append(*errs, fmt.Errorf("config: required struct %s is missing", fieldPath))
+				if required || hasAnyEnvValue(fv.Type().Elem(), opts) {
+					fv.Set(reflect.New(fv.Type().Elem()))
+				} else {
+					continue
 				}
-				continue
 			}
-			bindStruct(fv.Elem(), fieldPath, opts, errs)
+			bindStruct(fv.Elem(), fieldPath, yPath, yamlPresent, opts, errs)
 			continue
 		}
 
-		// Apply environment override when present.
+		envProvided := false
+		parseFailed := false
 		if envKey != "" {
 			if raw, ok := opts.envLookup(envKey); ok {
+				envProvided = true
 				if err := setFieldValue(fv, raw); err != nil {
+					parseFailed = true
 					*errs = append(*errs, fmt.Errorf("config: invalid value for %s (env %s): %w", fieldPath, envKey, err))
 				}
 			}
 		}
+		if parseFailed {
+			continue
+		}
 
-		// Apply safe default only when the field is still zero after YAML and env.
-		if hasDefault && isEmptyValue(fv) {
+		explicitlySet := envProvided || (yPath != "" && yamlPresent[yPath])
+
+		// Apply safe default only when neither YAML nor env explicitly supplied a value.
+		if hasDefault && !explicitlySet && isEmptyValue(fv) {
 			if err := setFieldValue(fv, defaultVal); err != nil {
 				*errs = append(*errs, fmt.Errorf("config: invalid default for %s: %w", fieldPath, err))
+				continue
 			}
 		}
 
@@ -267,6 +325,45 @@ func bindStruct(rv reflect.Value, pathPrefix string, opts *loadOptions, errs *[]
 			}
 		}
 	}
+}
+
+func hasAnyEnvValue(rt reflect.Type, opts *loadOptions) bool {
+	for i := range rt.NumField() {
+		sf := rt.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		if envKey := strings.TrimSpace(sf.Tag.Get("env")); envKey != "" {
+			if opts.envPrefix != "" {
+				envKey = opts.envPrefix + envKey
+			}
+			if _, ok := opts.envLookup(envKey); ok {
+				return true
+			}
+		}
+		ft := sf.Type
+		if isNestedStruct(ft) && hasAnyEnvValue(ft, opts) {
+			return true
+		}
+		if ft.Kind() == reflect.Pointer && isNestedStruct(ft.Elem()) && hasAnyEnvValue(ft.Elem(), opts) {
+			return true
+		}
+	}
+	return false
+}
+
+func yamlFieldName(sf reflect.StructField) string {
+	tag := sf.Tag.Get("yaml")
+	if tag == "-" {
+		return ""
+	}
+	if tag != "" {
+		name, _, _ := strings.Cut(tag, ",")
+		if name != "" {
+			return name
+		}
+	}
+	return strings.ToLower(sf.Name)
 }
 
 func validateStruct(rv reflect.Value, pathPrefix string, errs *[]error) {
@@ -335,18 +432,6 @@ func setFieldValue(fv reflect.Value, raw string) error {
 			return err
 		}
 		fv.SetInt(int64(d))
-		return nil
-	case urlPtrType:
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
-			fv.SetZero()
-			return nil
-		}
-		u, err := url.Parse(trimmed)
-		if err != nil || u.Scheme == "" || u.Host == "" {
-			return fmt.Errorf("must be an absolute URL with scheme and host")
-		}
-		fv.Set(reflect.ValueOf(u))
 		return nil
 	}
 

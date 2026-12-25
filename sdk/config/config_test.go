@@ -164,3 +164,55 @@ func TestMustLoad_PanicsOnFailure(t *testing.T) {
 	}()
 	_ = config.MustLoad[sampleConfig](config.WithEnvLookup(mapEnv(map[string]string{})))
 }
+
+func TestLoad_PreservesExplicitZeroValuesOverDefaultsAndPopulatesPointerSubStruct(t *testing.T) {
+	type tlsConfig struct {
+		Enabled bool `yaml:"enabled" env:"TLS_ENABLED" default:"true"`
+		Port    int  `yaml:"port" env:"TLS_PORT" default:"443"`
+	}
+	type zeroTestConfig struct {
+		EnableCache bool          `yaml:"enable_cache" env:"ENABLE_CACHE" default:"true"`
+		RetryCount  int           `yaml:"retry_count" env:"RETRY_COUNT" default:"3"`
+		Timeout     time.Duration `yaml:"timeout" env:"TIMEOUT" default:"5s"`
+		TLS         *tlsConfig    `yaml:"tls"`
+	}
+
+	// Explicit zero values from YAML and env must NOT be overwritten by default tags.
+	cfg, err := config.Load[zeroTestConfig](
+		config.WithYAMLBytes([]byte("enable_cache: false\nretry_count: 0\n")),
+		config.WithEnvLookup(mapEnv(map[string]string{
+			"TIMEOUT":     "0s",
+			"TLS_ENABLED": "false",
+		})),
+	)
+	if err != nil {
+		t.Fatalf("unexpected load error: %v", err)
+	}
+	if cfg.EnableCache {
+		t.Error("EnableCache = true, want explicit YAML false")
+	}
+	if cfg.RetryCount != 0 {
+		t.Errorf("RetryCount = %d, want explicit YAML 0", cfg.RetryCount)
+	}
+	if cfg.Timeout != 0 {
+		t.Errorf("Timeout = %v, want explicit env 0s", cfg.Timeout)
+	}
+	if cfg.TLS == nil || cfg.TLS.Enabled || cfg.TLS.Port != 443 {
+		t.Errorf("TLS = %+v, want non-nil {Enabled:false Port:443}", cfg.TLS)
+	}
+}
+
+func TestLoad_InvalidEnvValueReportsSingleParseErrorWithoutMissingNoise(t *testing.T) {
+	type intReqConfig struct {
+		Port int `env:"PORT" required:"true"`
+	}
+	_, err := config.Load[intReqConfig](config.WithEnvLookup(mapEnv(map[string]string{
+		"PORT": "not-a-number",
+	})))
+	if err == nil {
+		t.Fatal("expected parse error")
+	}
+	if strings.Contains(err.Error(), "missing or empty") {
+		t.Errorf("unexpected misleading missing-or-empty message alongside parse error: %v", err)
+	}
+}
