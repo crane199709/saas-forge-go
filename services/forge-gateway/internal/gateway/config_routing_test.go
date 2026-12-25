@@ -198,6 +198,7 @@ services:
 	if err != nil {
 		t.Fatalf("POST public ping: %v", err)
 	}
+	defer func() { _ = postResp.Body.Close() }()
 	assertProblemResponse(t, postResp, http.StatusUnauthorized, rest.CodeAuthUnauthenticated)
 
 	// 3. 内置端点（/healthz、/openapi.json）收到非 GET 请求应返回 405 Method Not Allowed。
@@ -207,6 +208,7 @@ services:
 			t.Fatalf("POST %s: %v", builtinPath, mErr)
 		}
 		assertProblemResponse(t, badMethodResp, http.StatusMethodNotAllowed, rest.CodeRequestMethod)
+		_ = badMethodResp.Body.Close()
 	}
 
 	// 4. 未注册的 Service Prefix 应返回 404 RFC 9457。
@@ -214,6 +216,7 @@ services:
 	if err != nil {
 		t.Fatalf("GET unknown prefix: %v", err)
 	}
+	defer func() { _ = notFoundResp.Body.Close() }()
 	assertProblemResponse(t, notFoundResp, http.StatusNotFound, rest.CodeResourceNotFound)
 
 	// 5. 验证热重载不中断在途连接：先发起一个阻塞在上游 A 的慢请求，再热重载切换到上游 B。
@@ -308,4 +311,36 @@ func assertProblemResponse(t *testing.T, resp *http.Response, wantStatus int, wa
 		t.Errorf("expected non-empty user_tip for code %q", problem.Code)
 	}
 	return problem
+}
+
+type stubRoundTripper struct{}
+
+func (stubRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, http.ErrNotSupported
+}
+
+// TestNewDoesNotPanicWhenDefaultTransportIsCustom 验证当全局 http.DefaultTransport
+// 被替换为非 *http.Transport 实现时，gateway.New 不应因类型断言失败而 panic。
+func TestNewDoesNotPanicWhenDefaultTransportIsCustom(t *testing.T) {
+	orig := http.DefaultTransport
+	http.DefaultTransport = stubRoundTripper{}
+	t.Cleanup(func() {
+		http.DefaultTransport = orig
+	})
+
+	gw, err := gateway.New(gateway.Options{
+		Routes: gateway.RoutesConfig{
+			Services: []gateway.ServiceRoute{
+				{
+					Prefix:   "/demo",
+					Upstream: "http://127.0.0.1:8102",
+					Realm:    authctx.RealmTenant,
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("gateway.New failed: %v", err)
+	}
+	gw.Close()
 }

@@ -269,6 +269,7 @@ func TestOpenAPI31AggregationSchemaCollisionSiblingRefsPartialFailureAndDocs(t *
 	if err != nil {
 		t.Fatalf("GET /openapi/nonexistent.json: %v", err)
 	}
+	defer func() { _ = missingResp.Body.Close() }()
 	assertProblemResponse(t, missingResp, http.StatusNotFound, rest.CodeResourceNotFound)
 }
 

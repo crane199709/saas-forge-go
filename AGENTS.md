@@ -16,7 +16,7 @@
 
 ## Coding standards
 
-- **Go 基线与模块边界**：使用 Go 1.27；仓库通过根目录 `go.work` 联动平台模块与独立的 `sdk/go.mod`。SDK 按能力拆分子包，外部 Business Service 按需导入；禁止包级与模块级循环依赖，由 Go 编译器与 `golangci-lint`（`depguard`）共同守卫。
+- **Go 基线与模块边界**：使用 Go 1.27；仓库通过根目录 `go.work` 联动平台模块、运行期 `sdk/go.mod` 与独立测试工具模块 `sdk/testkit/go.mod`。SDK 按能力拆分子包，外部 Business Service 按需导入且不继承测试容器传递依赖；禁止包级与模块级循环依赖，由 Go 编译器、`make check-sdk-deps` 与 `golangci-lint`（`depguard`）共同守卫。
 - **功能包垂直内聚**：`forge-core`、`demo-service` 及 Business Service 在 `internal/<feature>/` 下按业务功能垂直组织，包内聚合该领域的 HTTP handler、service、store 与 `sqlc` 查询；跨功能包仅经由导出的 `Service` 接口协作，禁止跨包直连对方数据表或 store。
 - **HTTP 与 OpenAPI 契约**：路由使用 `chi`，接口注册与校验使用 `huma` 并自动产出 OpenAPI 3.1 规范。对外路径统一为 `/<service_prefix>/v1/<plural-kebab-resources>`，服务间内部接口统一位于 `/internal/v1/**` 并由 `forge-gateway` 阻断外部访问。JSON 字段与 Query 参数统一使用 `snake_case`。
 - **响应体与错误格式**：对外接口结构体禁止复用数据库模型。成功直接返回资源 JSON（列表返回 `{items, page}`，删除返回 `204 No Content`）；失败统一返回扩展的 RFC 9457 Problem Details（`application/problem+json`），携带点分 `Error Code`（`<领域>.<原因>`）、国际化 `user_tip`、`trace_id` 与字段校验 `errors`；所有响应（含 `204`）均在响应头携带 `X-Trace-Id`。`/oauth2/*`、OIDC Discovery、JWKS 与健康检查端点遵循各自协议标准格式。
@@ -36,11 +36,12 @@
 | Go 源码注释必须使用中文（跳过生成文件与工具指令） | Lint / CI | `scripts/repoguard`（`zh-comments`），接入 `make check-guards` / `make lint` |
 | 禁止直接调用 `pgx.ParseConfig` / `pgxpool.ParseConfig` 泄露含密码 DSN | 架构 + Lint | `sdk/db/dsn.go` 单一脱敏封装 + `.golangci.yml` `forbidigo` + `sdk/db/db_test.go` |
 | 功能包 `sqlcgen` 须隐藏于 `<feature>/internal/sqlcgen` | 架构 + Lint | Go 编译器 `internal/` 可见性 + `scripts/repoguard`（`sqlc-internal-out`） |
-| 模块/SDK 依赖边界与禁用栈（ORM、Nacos、RocketMQ） | 架构 + Lint | `make check-sdk-deps` + `.golangci.yml` `depguard` + `scripts/repoguard`（`depguard-root-glob`） |
+| 模块/SDK 依赖边界与禁用栈（ORM、Nacos、RocketMQ、`sdk` 禁引 `testkit`/`testcontainers`） | 架构 + Lint | `make check-sdk-deps` + `.golangci.yml` `depguard` + `scripts/repoguard`（`depguard-root-glob`） |
+| 错误链包装、HTTP Body 释放、上下文传递与防结构体持有 `context.Context` | Lint / CI | `.golangci.yml`（`errorlint`、`bodyclose`、`noctx`、`containedctx`、`rowserrcheck`、`sqlclosecheck`） |
 | 规范文档与脚手架模板禁止残留旧 Java 栈/旧仓库引用 | Lint / CI | `scripts/repoguard`（`no-stale-java-refs`），接入 `make check-guards` / `make lint` |
 | `sqlc` 查询与 Schema 契约同步 | 契约检查 | `make sqlc-verify`（`sqlc compile` + `sqlc diff`） |
 | 租户事务回滚与共享刷新脱离单请求取消（`context.WithoutCancel`） | 架构 + 测试 + 约定 | 事务回滚由 `sdk/db.WithTenantTx` 统一收口；共享缓存刷新等语义场景由单测与代码评审把关 |
-| `FORCE RLS` 多租户隔离、日志脱敏、RFC 9457、OpenAPI 3.1 生成 | 架构 + 测试 | `sdk/*` 集成/单元测试（`go test -race`）+ `frontend` `pnpm check:openapi` |
+| `FORCE RLS` 多租户隔离、日志脱敏、RFC 9457、OpenAPI 3.1 生成 | 架构 + 测试 | `sdk/*` 与 `tests/integration` 集成/单元测试（`go test -race`）+ `frontend` `pnpm check:openapi` |
 | 关键代码处写清「为什么」与领域词汇符合 `GLOSSARY.md` | 人工判断 | 本文件与 `GLOSSARY.md`（静态工具无法衡量注释质量与语境贴合度） |
 
 ## 前端界面与契约同步

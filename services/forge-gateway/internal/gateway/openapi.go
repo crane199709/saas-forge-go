@@ -9,7 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -112,10 +112,10 @@ var docsPageTemplate = template.Must(template.New("gateway-docs").Parse(`<!DOCTY
 `))
 
 // ServeDocs 渲染统一 API 文档入口页（GET /docs），列出聚合规范与各服务独立 OpenAPI 3.1 链接。
-func (a *openAPIAggregator) ServeDocs(w http.ResponseWriter, snap *routeSnapshot) {
+func (a *openAPIAggregator) ServeDocs(w http.ResponseWriter, r *http.Request, snap *routeSnapshot) {
 	items := a.serviceIndexItems(snap)
 	var buf bytes.Buffer
-	_ = docsPageTemplate.Execute(&buf, struct {
+	if err := docsPageTemplate.Execute(&buf, struct {
 		Title    string
 		Version  string
 		Services []openAPIServiceIndexItem
@@ -123,7 +123,17 @@ func (a *openAPIAggregator) ServeDocs(w http.ResponseWriter, snap *routeSnapshot
 		Title:    a.cfg.Title,
 		Version:  a.cfg.Version,
 		Services: items,
-	})
+	}); err != nil {
+		if a.logger != nil {
+			a.logger.ErrorContext(r.Context(), "渲染网关 API 文档页面失败", "error", err.Error())
+		}
+		rest.WriteProblem(w, r, a.catalog, rest.NewError(
+			http.StatusInternalServerError,
+			rest.CodeSystemInternal,
+			"failed to render gateway docs page",
+		).WithCause(err))
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(buf.Bytes())
@@ -485,7 +495,7 @@ func sortedMapKeys(m map[string]any) []string {
 	for k := range m {
 		keys = append(keys, k)
 	}
-	sort.Strings(keys)
+	slices.Sort(keys)
 	return keys
 }
 

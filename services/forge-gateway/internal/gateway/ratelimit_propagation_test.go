@@ -217,6 +217,7 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("req3: %v", err)
 	}
+	defer func() { _ = resp3.Body.Close() }()
 	retryAfter, convErr := strconv.Atoi(resp3.Header.Get("Retry-After"))
 	if convErr != nil || retryAfter < 1 {
 		t.Errorf("expected positive integer Retry-After header, got %q", resp3.Header.Get("Retry-After"))
@@ -241,6 +242,7 @@ func TestTenantRateLimitFairnessAndContextPropagation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reqB2: %v", err)
 	}
+	defer func() { _ = respB2.Body.Close() }()
 	assertProblemResponse(t, respB2, http.StatusTooManyRequests, rest.CodeRateLimitExceeded)
 
 	// 5. Platform Realm 请求无租户上下文，不受租户限流影响（连续发送 3 次均放行）。

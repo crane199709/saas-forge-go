@@ -3,6 +3,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,7 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -84,14 +85,12 @@ func run(root string, now time.Time, stdout, stderr io.Writer) error {
 	all = append(all, vStale...)
 
 	if len(all) > 0 {
-		sort.Slice(all, func(i, j int) bool {
-			if all[i].File != all[j].File {
-				return all[i].File < all[j].File
-			}
-			if all[i].Line != all[j].Line {
-				return all[i].Line < all[j].Line
-			}
-			return all[i].Rule < all[j].Rule
+		slices.SortFunc(all, func(a, b violation) int {
+			return cmp.Or(
+				cmp.Compare(a.File, b.File),
+				cmp.Compare(a.Line, b.Line),
+				cmp.Compare(a.Rule, b.Rule),
+			)
 		})
 		for _, v := range all {
 			_, _ = fmt.Fprintln(stderr, v.String())

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -28,9 +29,8 @@ const (
 	HeaderClientIP          = "X-Forge-Client-Ip"
 )
 
-// ForwardedSecurityHeaders 列出全部由网关独占写入的安全上下文请求头。
-// 入站请求若携带其中任意请求头，网关必须在鉴权和转发前统一清除。
-var ForwardedSecurityHeaders = []string{
+// forwardedSecurityHeaders 保存全部由网关独占写入的安全上下文请求头，保持包内私有以防外部篡改。
+var forwardedSecurityHeaders = [...]string{
 	HeaderRealm,
 	HeaderSubject,
 	HeaderTenantID,
@@ -41,6 +41,12 @@ var ForwardedSecurityHeaders = []string{
 	HeaderOperatorVersion,
 	HeaderSessionID,
 	HeaderClientIP,
+}
+
+// ForwardedSecurityHeaders 返回由网关独占写入的安全上下文请求头清单的独立副本。
+// 入站请求若携带其中任意请求头，网关必须在鉴权和转发前统一清除。
+func ForwardedSecurityHeaders() []string {
+	return slices.Clone(forwardedSecurityHeaders[:])
 }
 
 // TenantStatusAccessible 判断租户当前生命周期状态是否允许其 Membership 正常访问。

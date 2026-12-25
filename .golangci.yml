@@ -6,9 +6,13 @@ run:
 linters:
   default: standard
   enable:
+    - bodyclose
+    - containedctx
     - depguard
+    - errorlint
     - forbidigo
     - misspell
+    - noctx
     - rowserrcheck
     - sqlclosecheck
   settings:
@@ -52,6 +56,17 @@ linters:
               desc: "Forge SDK 必须独立于仓库部署包，禁止依赖 deploy/*"
             - pkg: "github.com/crane199709/saas-forge-go/internal"
               desc: "Forge SDK 禁止依赖根模块 internal/*"
+        sdk-no-testkit:
+          files:
+            - "**/sdk/*.go"
+            - "**/sdk/**/*.go"
+            - "!**/sdk/testkit/*.go"
+            - "!**/sdk/testkit/**/*.go"
+          deny:
+            - pkg: "github.com/crane199709/saas-forge-go/sdk/testkit"
+              desc: "Forge SDK 生产模块禁止依赖独立测试工具模块 sdk/testkit，以免污染业务服务依赖图"
+            - pkg: "github.com/testcontainers/testcontainers-go"
+              desc: "Forge SDK 生产模块禁止直接依赖 testcontainers-go，请将容器集成测试放在根模块 tests/integration/"
         gateway-boundary:
           files:
             - "**/services/forge-gateway/*.go"
@@ -81,3 +96,7 @@ linters:
               desc: "demo-service 须仅通过 Forge SDK 与 HTTP 契约接入，禁止导入 forge-gateway"
   exclusions:
     generated: strict
+    rules:
+      - path: _test\.go
+        linters:
+          - noctx

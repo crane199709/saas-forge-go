@@ -169,6 +169,13 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 		return resp
 	}
 
+	doProblemReq := func(method, path, token string, wantStatus int, wantCode string) {
+		t.Helper()
+		resp := doReq(method, path, token)
+		defer func() { _ = resp.Body.Close() }()
+		assertProblemResponse(t, resp, wantStatus, wantCode)
+	}
+
 	// 1. 合法 Tenant Token 访问租户业务端点应放行；且处于 trial 状态的租户也应放行。
 	resp := doReq(http.MethodGet, "/demo/v1/orders", tenantToken)
 	if resp.StatusCode != http.StatusOK {
@@ -192,13 +199,12 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 		"/demo/internal/ops/tasks",
 		"/demo/v1/../internal/v1/ops/dead-events",
 	} {
-		r := doReq(http.MethodGet, internalPath, tenantToken)
-		assertProblemResponse(t, r, http.StatusForbidden, rest.CodeAuthForbidden)
+		doProblemReq(http.MethodGet, internalPath, tenantToken, http.StatusForbidden, rest.CodeAuthForbidden)
 	}
 
 	// 3. 双 Realm 严格隔离：Tenant Token 不能访问 Platform 前缀，Platform Token 不能访问 Tenant 前缀。
-	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", tenantToken), http.StatusForbidden, rest.CodeAuthRealmMismatch)
-	assertProblemResponse(t, doReq(http.MethodGet, "/demo/v1/orders", platformToken), http.StatusForbidden, rest.CodeAuthRealmMismatch)
+	doProblemReq(http.MethodGet, "/platform/v1/tenants", tenantToken, http.StatusForbidden, rest.CodeAuthRealmMismatch)
+	doProblemReq(http.MethodGet, "/demo/v1/orders", platformToken, http.StatusForbidden, rest.CodeAuthRealmMismatch)
 
 	// Platform Token 访问 Platform 前缀正常放行。
 	resp = doReq(http.MethodGet, "/platform/v1/tenants", platformToken)
@@ -209,18 +215,18 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 
 	// 4. Membership version 递增后，旧 Token 立即失效（401 auth.invalid_token）。
 	mustSetRedis(t, ctx, isolated.Client, auth.MembershipVersionKey(isolated.Prefix, tenantID, membershipID), "2")
-	assertProblemResponse(t, doReq(http.MethodGet, "/demo/v1/orders", tenantToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	doProblemReq(http.MethodGet, "/demo/v1/orders", tenantToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 	mustSetRedis(t, ctx, isolated.Client, auth.MembershipVersionKey(isolated.Prefix, tenantID, membershipID), "1")
 
 	// 5. Membership 停用后，立即拒绝（401 auth.invalid_token）。
 	mustSetRedis(t, ctx, isolated.Client, auth.MembershipStatusKey(isolated.Prefix, tenantID, membershipID), "disabled")
-	assertProblemResponse(t, doReq(http.MethodGet, "/demo/v1/orders", tenantToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	doProblemReq(http.MethodGet, "/demo/v1/orders", tenantToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 	mustSetRedis(t, ctx, isolated.Client, auth.MembershipStatusKey(isolated.Prefix, tenantID, membershipID), auth.MembershipStatusActive)
 
 	// 6. Tenant 进入非活动状态（如 suspended / expired / deleted）后，立即拒绝（401 auth.invalid_token）。
 	for _, inactive := range []string{"suspended", "expired", "archived", "deleted"} {
 		mustSetRedis(t, ctx, isolated.Client, auth.TenantStatusKey(isolated.Prefix, tenantID), inactive)
-		assertProblemResponse(t, doReq(http.MethodGet, "/demo/v1/orders", tenantToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+		doProblemReq(http.MethodGet, "/demo/v1/orders", tenantToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 	}
 	mustSetRedis(t, ctx, isolated.Client, auth.TenantStatusKey(isolated.Prefix, tenantID), auth.TenantStatusActive)
 
@@ -230,13 +236,13 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 		auth.ClaimRealm:      string(authctx.RealmPlatform),
 		auth.ClaimOperatorID: operatorID,
 	}, time.Now().Add(5*time.Minute))
-	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformTokenNoVer), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	doProblemReq(http.MethodGet, "/platform/v1/tenants", platformTokenNoVer, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorVersionKey(isolated.Prefix, operatorID), "4")
-	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	doProblemReq(http.MethodGet, "/platform/v1/tenants", platformToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorVersionKey(isolated.Prefix, operatorID), "3")
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorStatusKey(isolated.Prefix, operatorID), "disabled")
-	assertProblemResponse(t, doReq(http.MethodGet, "/platform/v1/tenants", platformToken), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	doProblemReq(http.MethodGet, "/platform/v1/tenants", platformToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 
 	// 8. 未配置 StateChecker 时必须 fail-closed 返回 503，绝不静默跳过即时失效检查。
 	noStateGW, err := gateway.New(gateway.Options{
@@ -260,6 +266,7 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 	if err != nil {
 		t.Fatalf("do noState req: %v", err)
 	}
+	defer func() { _ = noStateResp.Body.Close() }()
 	assertProblemResponse(t, noStateResp, http.StatusServiceUnavailable, rest.CodeSystemUnavailable)
 
 	// 9. Redis 不可用时必须 fail-closed 返回 503 system.unavailable（不能返回 401 误导客户端登出，更不能放行）。
@@ -297,6 +304,7 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 	if err != nil {
 		t.Fatalf("do broken req: %v", err)
 	}
+	defer func() { _ = brokenResp.Body.Close() }()
 	assertProblemResponse(t, brokenResp, http.StatusServiceUnavailable, rest.CodeSystemUnavailable)
 }
 

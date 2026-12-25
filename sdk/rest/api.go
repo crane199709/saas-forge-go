@@ -3,6 +3,7 @@ package rest
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -102,7 +103,7 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 				if rec := recover(); rec != nil {
 					// http.ErrAbortHandler 是 Go net/http 用来主动静默中断连接的哨兵 panic，
 					// 必须原样重新抛出，不能吞掉。
-					if rec == http.ErrAbortHandler {
+					if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 						panic(rec)
 					}
 					if cfg.Logger != nil {

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/crane199709/saas-forge-go/sdk"
@@ -26,13 +27,16 @@ func main() {
 	configFile := flag.String("config", os.Getenv("FORGE_GATEWAY_CONFIG_FILE"), "可选的网关主 YAML 配置文件路径")
 	flag.Parse()
 
-	if err := run(*configFile); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := run(ctx, *configFile); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "forge-gateway 启动或运行失败: %v\n", err)
 		os.Exit(1)
 	}
 }
 
-func run(configFile string) error {
+func run(ctx context.Context, configFile string) error {
 	var loadOpts []sdkcfg.Option
 	if trimmed := strings.TrimSpace(configFile); trimmed != "" {
 		loadOpts = append(loadOpts, sdkcfg.WithYAMLFile(trimmed))
@@ -48,9 +52,6 @@ func run(configFile string) error {
 		Level:   parseLogLevel(cfg.LogLevel),
 	})
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	shutdownTracing, tp, err := telemetry.InitTracing(ctx, telemetry.TraceConfig{
 		ServiceName:    "forge-gateway",
 		ServiceVersion: sdk.Version,
@@ -59,7 +60,7 @@ func run(configFile string) error {
 		return fmt.Errorf("初始化 OpenTelemetry 失败: %w", err)
 	}
 	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
 		defer cancel()
 		_ = shutdownTracing(shutCtx)
 	}()
@@ -112,21 +113,37 @@ func run(configFile string) error {
 	}
 	defer gw.Close()
 
+	// 使用独立的子 context 与 WaitGroup 管理后台热重载协程：
+	// 按 defer LIFO 顺序，先取消后台任务并等待全部协程退出，再释放 gw.Close() 与底层资源，避免孤儿协程。
+	bgCtx, cancelBg := context.WithCancel(ctx)
+	var bgWG sync.WaitGroup
+	defer func() {
+		cancelBg()
+		bgWG.Wait()
+	}()
+
 	// 启动路由文件轮询监听，同时注册 SIGHUP 信号以支持运维主动触发零中断热重载。
-	go gw.WatchRoutesFile(ctx, cfg.RoutesFile, cfg.ReloadInterval)
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		gw.WatchRoutesFile(bgCtx, cfg.RoutesFile, cfg.ReloadInterval)
+	}()
+
 	sighup := make(chan os.Signal, 1)
 	signal.Notify(sighup, syscall.SIGHUP)
 	defer signal.Stop(sighup)
+	bgWG.Add(1)
 	go func() {
+		defer bgWG.Done()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-bgCtx.Done():
 				return
 			case <-sighup:
 				if reloadErr := gw.ReloadRoutesFile(cfg.RoutesFile); reloadErr != nil {
-					logger.ErrorContext(ctx, "收到 SIGHUP 但路由重载失败，保留旧快照", "error", reloadErr.Error())
+					logger.ErrorContext(bgCtx, "收到 SIGHUP 但路由重载失败，保留旧快照", "error", reloadErr.Error())
 				} else {
-					logger.InfoContext(ctx, "收到 SIGHUP，网关路由热重载完成", "routes_file", cfg.RoutesFile)
+					logger.InfoContext(bgCtx, "收到 SIGHUP，网关路由热重载完成", "routes_file", cfg.RoutesFile)
 				}
 			}
 		}
@@ -153,7 +170,7 @@ func run(configFile string) error {
 		return serveErr
 	case <-ctx.Done():
 		logger.Info("收到退出信号，开始优雅关闭 forge-gateway")
-		shutCtx, cancel := context.WithTimeout(context.Background(), cfg.Server.ShutdownTimeout)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), cfg.Server.ShutdownTimeout)
 		defer cancel()
 		return srv.Shutdown(shutCtx)
 	}

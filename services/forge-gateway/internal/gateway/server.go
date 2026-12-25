@@ -116,8 +116,13 @@ func New(opts Options) (*Gateway, error) {
 	transport := opts.Transport
 	var ownedTransport *http.Transport
 	if transport == nil {
-		// 使用独立克隆的默认 Transport，在热重载路由快照时复用同一底层连接池，保持长连接不断开。
-		ownedTransport = http.DefaultTransport.(*http.Transport).Clone()
+		// 优先克隆默认 *http.Transport 以在热重载路由快照时复用连接池；
+		// 若全局 http.DefaultTransport 已被替换为自定义 RoundTripper，则安全回退到新建 *http.Transport。
+		if base, ok := http.DefaultTransport.(*http.Transport); ok && base != nil {
+			ownedTransport = base.Clone()
+		} else {
+			ownedTransport = &http.Transport{}
+		}
 		transport = ownedTransport
 	}
 	httpClient := opts.HTTPClient
@@ -352,7 +357,7 @@ func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if rec := recover(); rec != nil {
-				if rec == http.ErrAbortHandler {
+				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 					panic(rec)
 				}
 				g.logger.ErrorContext(r.Context(), "网关请求处理发生未捕获 panic",
@@ -517,7 +522,7 @@ func (g *Gateway) tryServeBuiltin(w http.ResponseWriter, r *http.Request, cleanP
 
 	switch {
 	case isDocs:
-		g.openAPI.ServeDocs(w, snap)
+		g.openAPI.ServeDocs(w, r, snap)
 	case isOpenAPIAgg:
 		g.openAPI.ServeAggregated(w, r, snap)
 	case isOpenAPIIndex:
@@ -580,7 +585,7 @@ func (s *compiledService) isAnonymous(method, cleanPath string) bool {
 }
 
 func stripSecurityHeaders(h http.Header) {
-	for _, name := range auth.ForwardedSecurityHeaders {
+	for _, name := range auth.ForwardedSecurityHeaders() {
 		h.Del(name)
 	}
 }

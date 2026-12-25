@@ -1,13 +1,14 @@
 package rest
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,7 +361,7 @@ func CatalogFrom(ctx context.Context) *Catalog {
 func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err error) {
 	acceptLang := ""
 	instance := ""
-	ctx := context.Background()
+	var ctx context.Context
 	if r != nil {
 		ctx = r.Context()
 		acceptLang = r.Header.Get("Accept-Language")
@@ -609,11 +610,11 @@ func parseAcceptLanguage(header string) []string {
 		}
 		prefs = append(prefs, langPref{tag: tag, q: q, order: i})
 	}
-	sort.SliceStable(prefs, func(i, j int) bool {
-		if prefs[i].q == prefs[j].q {
-			return prefs[i].order < prefs[j].order
+	slices.SortStableFunc(prefs, func(a, b langPref) int {
+		if c := cmp.Compare(b.q, a.q); c != 0 {
+			return c
 		}
-		return prefs[i].q > prefs[j].q
+		return cmp.Compare(a.order, b.order)
 	})
 	out := make([]string, 0, len(prefs))
 	for _, p := range prefs {

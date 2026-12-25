@@ -155,7 +155,7 @@ func requireActiveTenantUUID(ctx context.Context) (uuid.UUID, error) {
 	}
 	parsed, err := uuid.Parse(raw)
 	if err != nil {
-		return uuid.Nil, fmt.Errorf("%w: %v", ErrInvalidActiveTenant, err)
+		return uuid.Nil, fmt.Errorf("%w: %w", ErrInvalidActiveTenant, err)
 	}
 	return parsed, nil
 }

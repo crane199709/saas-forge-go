@@ -44,4 +44,16 @@ func TestStateKeysAndAccessibility(t *testing.T) {
 	if got, want := auth.TenantRateLimitKey("t:1:", "ten-1"), "t:1:gateway:ratelimit:tenant:ten-1"; got != want {
 		t.Errorf("TenantRateLimitKey = %q, want %q", got, want)
 	}
+
+	// 验证 ForwardedSecurityHeaders 返回的是独立副本，外部修改不会污染后续调用。
+	headers := auth.ForwardedSecurityHeaders()
+	if len(headers) == 0 {
+		t.Fatal("expected non-empty ForwardedSecurityHeaders")
+	}
+	origFirst := headers[0]
+	headers[0] = "X-Tampered-Header"
+	again := auth.ForwardedSecurityHeaders()
+	if again[0] != origFirst {
+		t.Fatalf("ForwardedSecurityHeaders mutated across calls: got %q, want %q", again[0], origFirst)
+	}
 }
