@@ -7,6 +7,8 @@ linters:
   default: standard
   enable:
     - bodyclose
+    # 上下文静态检查选用 containedctx + noctx（生产代码强制），暂不启用 contextcheck：
+    # contextcheck 会对 httputil.ReverseProxy.Rewrite 回调构造链及 http.HandlerFunc defer 闭包产生大量误报。
     - containedctx
     - depguard
     - errorlint

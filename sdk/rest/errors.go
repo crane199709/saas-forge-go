@@ -361,7 +361,7 @@ func CatalogFrom(ctx context.Context) *Catalog {
 func WriteProblem(w http.ResponseWriter, r *http.Request, catalog *Catalog, err error) {
 	acceptLang := ""
 	instance := ""
-	var ctx context.Context
+	ctx := context.Background()
 	if r != nil {
 		ctx = r.Context()
 		acceptLang = r.Header.Get("Accept-Language")
