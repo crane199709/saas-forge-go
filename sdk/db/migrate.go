@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"strings"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
 )
@@ -27,12 +26,13 @@ type MigrateConfig struct {
 // Migrate 使用 cfg.MigratorDSN 打开一个短生命周期数据库连接，执行 cfg.MigrationsFS 中所有未应用的 SQL 迁移。
 // 函数返回前会通过 defer 确保关闭该连接，避免运行期服务长期持有高权限迁移账号连接。
 func Migrate(ctx context.Context, cfg MigrateConfig) ([]*goose.MigrationResult, error) {
-	dsn := strings.TrimSpace(cfg.MigratorDSN)
-	if dsn == "" {
-		return nil, errors.New("db: migrator DSN is required")
-	}
 	if cfg.MigrationsFS == nil {
 		return nil, errors.New("db: migrations filesystem is required")
+	}
+
+	pgxCfg, err := parseConnConfig(cfg.MigratorDSN, "migrator")
+	if err != nil {
+		return nil, err
 	}
 
 	// 若迁移文件位于嵌入文件系统的子目录中，使用 fs.Sub 切换到该子目录作为根视图。
@@ -43,12 +43,6 @@ func Migrate(ctx context.Context, cfg MigrateConfig) ([]*goose.MigrationResult, 
 			return nil, fmt.Errorf("db: open migrations subdir %q: %w", dir, err)
 		}
 		migFS = sub
-	}
-
-	pgxCfg, err := pgx.ParseConfig(dsn)
-	if err != nil {
-		// 安全注意：禁止直接 %w 包装 *pgconn.ParseConfigError，因为其错误消息中会携带包含密码的原始 DSN。
-		return nil, errors.New("db: invalid migrator DSN format")
 	}
 
 	// goose 需要标准库 *sql.DB 接口，这里通过 pgx/v5/stdlib 适配器把 pgx 配置桥接为 *sql.DB。

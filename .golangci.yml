@@ -7,10 +7,20 @@ linters:
   default: standard
   enable:
     - depguard
+    - forbidigo
     - misspell
     - rowserrcheck
     - sqlclosecheck
   settings:
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^pgx\.ParseConfig$'
+          pkg: '^github\.com/jackc/pgx/v5$'
+          msg: '禁止直接调用 pgx.ParseConfig（*pgconn.ParseConfigError 会泄露含密码的原始 DSN）；请改用 sdk/db.Migrate 或 sdk/db/dsn.go 中的脱敏封装'
+        - pattern: '^pgxpool\.ParseConfig$'
+          pkg: '^github\.com/jackc/pgx/v5/pgxpool$'
+          msg: '禁止直接调用 pgxpool.ParseConfig（*pgconn.ParseConfigError 会泄露含密码的原始 DSN）；请改用 sdk/db.OpenPool 或 sdk/db/dsn.go 中的脱敏封装'
     depguard:
       rules:
         forbidden-stack:

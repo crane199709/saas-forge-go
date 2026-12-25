@@ -38,14 +38,9 @@ type PoolConfig struct {
 
 // OpenPool 解析 cfg.DSN，应用连接池限制，并在返回前执行一次 Ping 验证数据库连通性。
 func OpenPool(ctx context.Context, cfg PoolConfig) (*pgxpool.Pool, error) {
-	dsn := strings.TrimSpace(cfg.DSN)
-	if dsn == "" {
-		return nil, errors.New("db: pool DSN is required")
-	}
-	poolCfg, err := pgxpool.ParseConfig(dsn)
+	poolCfg, err := parsePoolConfig(cfg.DSN, "pool")
 	if err != nil {
-		// 安全注意：禁止直接包装 *pgconn.ParseConfigError，因为其错误消息中会携带包含密码的原始 DSN。
-		return nil, errors.New("db: invalid pool DSN format")
+		return nil, err
 	}
 	if cfg.MaxConns > 0 {
 		poolCfg.MaxConns = cfg.MaxConns
