@@ -1,0 +1,9 @@
+dist
+dist-v2
+coverage
+test-results
+playwright-report
+blob-report
+pnpm-lock.yaml
+packages/sdk/src/generated
+packages/sub-app-kit/templates

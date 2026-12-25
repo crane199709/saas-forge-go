@@ -1,0 +1,216 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SaaS Forge Platform API (Baseline Contract)",
+    "version": "1.0.0",
+    "description": "Phase 0 baseline OpenAPI 3.1 contract matching ADR-0005 (direct snake_case JSON, 204 No Content, extended RFC 9457 Problem Details, X-Trace-Id). Replaced by live Go huma exports from forge-core/forge-gateway in subsequent phases."
+  },
+  "paths": {
+    "/platform/v1/tenants": {
+      "get": {
+        "operationId": "listTenants",
+        "summary": "分页查询 Tenant 列表",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "default": 1 }
+          },
+          {
+            "name": "size",
+            "in": "query",
+            "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": { "$ref": "#/components/schemas/TenantStatus" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "租户分页列表",
+            "headers": {
+              "X-Trace-Id": { "$ref": "#/components/headers/TraceId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TenantList" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/ProblemError" }
+        }
+      },
+      "post": {
+        "operationId": "createTenant",
+        "summary": "创建 Tenant",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CreateTenantRequest" }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "已创建的 Tenant",
+            "headers": {
+              "X-Trace-Id": { "$ref": "#/components/headers/TraceId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TenantSummary" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    },
+    "/platform/v1/tenants/{tenant_id}": {
+      "get": {
+        "operationId": "getTenant",
+        "summary": "获取单个 Tenant 详情",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Tenant 详情",
+            "headers": {
+              "X-Trace-Id": { "$ref": "#/components/headers/TraceId" }
+            },
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/TenantSummary" }
+              }
+            }
+          },
+          "default": { "$ref": "#/components/responses/ProblemError" }
+        }
+      },
+      "delete": {
+        "operationId": "deleteTenant",
+        "summary": "逻辑删除 Tenant（进入冷静期）",
+        "parameters": [
+          {
+            "name": "tenant_id",
+            "in": "path",
+            "required": true,
+            "schema": { "type": "string" }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "已受理删除，无响应体",
+            "headers": {
+              "X-Trace-Id": { "$ref": "#/components/headers/TraceId" }
+            }
+          },
+          "default": { "$ref": "#/components/responses/ProblemError" }
+        }
+      }
+    }
+  },
+  "components": {
+    "headers": {
+      "TraceId": {
+        "description": "本次请求的分布式追踪标识",
+        "schema": { "type": "string" }
+      }
+    },
+    "responses": {
+      "ProblemError": {
+        "description": "扩展 RFC 9457 Problem Details 错误响应",
+        "headers": {
+          "X-Trace-Id": { "$ref": "#/components/headers/TraceId" }
+        },
+        "content": {
+          "application/problem+json": {
+            "schema": { "$ref": "#/components/schemas/ProblemDetails" }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "TenantStatus": {
+        "type": "string",
+        "enum": ["pending", "trial", "active", "suspended", "expired", "archived", "deleted"]
+      },
+      "TenantSummary": {
+        "type": "object",
+        "required": ["id", "code", "name", "status", "created_at"],
+        "properties": {
+          "id": { "type": "string", "format": "uuid" },
+          "code": { "type": "string" },
+          "name": { "type": "string" },
+          "status": { "$ref": "#/components/schemas/TenantStatus" },
+          "created_at": { "type": "string", "format": "date-time" }
+        }
+      },
+      "CreateTenantRequest": {
+        "type": "object",
+        "required": ["code", "name"],
+        "properties": {
+          "code": { "type": "string" },
+          "name": { "type": "string" }
+        }
+      },
+      "PageMeta": {
+        "type": "object",
+        "required": ["number", "size", "total", "has_more"],
+        "properties": {
+          "number": { "type": "integer", "minimum": 1 },
+          "size": { "type": "integer", "minimum": 1 },
+          "total": { "type": "integer", "minimum": 0 },
+          "has_more": { "type": "boolean" }
+        }
+      },
+      "TenantList": {
+        "type": "object",
+        "required": ["items", "page"],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/TenantSummary" }
+          },
+          "page": { "$ref": "#/components/schemas/PageMeta" }
+        }
+      },
+      "ProblemFieldError": {
+        "type": "object",
+        "required": ["field", "code"],
+        "properties": {
+          "field": { "type": "string" },
+          "code": { "type": "string" },
+          "user_tip": { "type": "string" }
+        }
+      },
+      "ProblemDetails": {
+        "type": "object",
+        "required": ["status", "title", "code"],
+        "properties": {
+          "type": { "type": "string", "format": "uri-reference" },
+          "title": { "type": "string" },
+          "status": { "type": "integer" },
+          "detail": { "type": "string" },
+          "instance": { "type": "string" },
+          "code": { "type": "string" },
+          "user_tip": { "type": "string" },
+          "trace_id": { "type": "string" },
+          "errors": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/ProblemFieldError" }
+          }
+        }
+      }
+    }
+  }
+}

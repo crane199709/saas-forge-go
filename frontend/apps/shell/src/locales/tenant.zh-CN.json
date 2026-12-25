@@ -1,0 +1,483 @@
+{
+  "app": {
+    "title": "SaaS Forge 租户端",
+    "workbench": "工作台"
+  },
+  "auth": {
+    "title": "租户登录",
+    "account": "账号或邮箱",
+    "logout": "退出",
+    "logoutFailed": "本地凭证已清除，但 IAM 退出失败，浏览器仍可能保持登录。请重试退出。",
+    "loginAgain": "重新登录",
+    "retryLogout": "重试退出",
+    "mode": {
+      "password": "密码登录",
+      "code": "验证码登录",
+      "register": "注册"
+    },
+    "forgotPassword": "忘记密码"
+  },
+  "result": {
+    "workbench": "返回工作台"
+  },
+  "tenant": {
+    "selectTitle": "选择租户",
+    "switcher": "切换租户",
+    "leave": "离开租户",
+    "leaveConfirm": "离开后将无法再进入「{tenant}」，除非被重新邀请。确定离开吗？",
+    "cancel": "取消"
+  },
+  "subApp": {
+    "loading": "正在加载子应用 {app}…",
+    "timeout": "子应用 {app} 加载超时，请稍后刷新重试。",
+    "loadError": "子应用 {app} 加载失败，请稍后刷新重试；仍失败请联系管理员检查应用注册表中的入口地址。",
+    "versionTooLow": "子应用 {app} 需要更高版本的共享依赖（{detail}），已拒绝加载，请联系管理员。"
+  },
+  "audit": {
+    "title": "审计日志",
+    "nav": "审计日志"
+  },
+  "mfa": {
+    "bindRequired": "该租户要求两步验证。请先绑定验证器，完成后将自动进入；绑定后，登录任何租户都需输入动态码。",
+    "code": "动态码",
+    "recoveryCode": "恢复码",
+    "useRecoveryCode": "改用恢复码",
+    "useCode": "改用动态码",
+    "cancel": "取消",
+    "reloginRequired": "请重新登录以完成两步验证"
+  },
+  "account": {
+    "mfa": {
+      "title": "两步验证",
+      "bound": "已绑定验证器，登录时需输入动态码。",
+      "unbound": "未绑定验证器。绑定后登录时需输入动态码；部分租户要求绑定后才能进入。",
+      "bind": "绑定验证器",
+      "regenerate": "重新生成恢复码",
+      "regenerateHint": "重新生成后，原有恢复码全部作废。",
+      "unbind": "解绑验证器",
+      "unbindHint": "解绑后将无法进入要求两步验证的租户。"
+    },
+    "nav": "账号安全",
+    "session": {
+      "title": "当前会话",
+      "identityName": "身份名",
+      "tenantName": "租户名",
+      "identityId": "Identity ID",
+      "tenantId": "Tenant ID",
+      "membershipId": "Membership ID"
+    },
+    "danger": {
+      "title": "危险操作"
+    }
+  },
+  "menuLayout": {
+    "resetImpact": "全体成员的导航将恢复默认顺序，自定义分组会被删除。",
+    "nav": "菜单管理"
+  },
+  "common": {
+    "actions": "操作"
+  },
+  "code": {
+    "target": "邮箱或手机号",
+    "code": "验证码",
+    "send": "获取验证码",
+    "resendIn": "{seconds} 秒后重新获取"
+  },
+  "register": {
+    "account": "账号（字母开头，3–64 位）",
+    "password": "密码（至少 8 位）",
+    "displayName": "昵称（可选）",
+    "submit": "注册并登录"
+  },
+  "org": {
+    "nav": "组织管理",
+    "title": "组织管理",
+    "tabs": {
+      "departments": "部门",
+      "positions": "岗位",
+      "attributes": "扩展属性",
+      "members": "成员分配"
+    },
+    "department": {
+      "name": "部门名称",
+      "createRoot": "新建根部门",
+      "createChild": "新建下级",
+      "parent": "上级部门",
+      "rootOption": "（无，作为根部门）",
+      "delete": "删除",
+      "empty": "暂无部门",
+      "createUnder": "在「{name}」下新建部门",
+      "edit": "编辑",
+      "save": "保存",
+      "cancel": "取消"
+    },
+    "position": {
+      "name": "岗位名称",
+      "create": "新建岗位",
+      "delete": "删除",
+      "edit": "编辑",
+      "save": "保存",
+      "cancel": "取消",
+      "empty": "暂无岗位"
+    },
+    "attribute": {
+      "code": "编码",
+      "name": "名称",
+      "type": "类型",
+      "required": "必填",
+      "create": "新建扩展属性",
+      "save": "保存",
+      "delete": "删除",
+      "types": {
+        "string": "文本",
+        "number": "数值",
+        "boolean": "是/否"
+      },
+      "codePlaceholder": "小写字母开头",
+      "edit": "编辑",
+      "cancel": "取消",
+      "empty": "暂无扩展属性"
+    },
+    "member": {
+      "name": "成员",
+      "account": "账号",
+      "status": "状态",
+      "primary": "主部门",
+      "concurrent": "兼任部门",
+      "positions": "岗位",
+      "attributes": "扩展属性",
+      "edit": "分配",
+      "save": "保存",
+      "cancel": "取消",
+      "dialog": "分配 {name}"
+    }
+  },
+  "invitation": {
+    "title": "接受邀请",
+    "prompt": "你受邀加入租户「{tenant}」。",
+    "accept": "接受邀请",
+    "accepted": "已加入租户「{tenant}」，请登录后进入。"
+  },
+  "role": {
+    "nav": "角色管理",
+    "title": "角色管理",
+    "tabs": {
+      "roles": "角色",
+      "members": "成员分配"
+    },
+    "list": {
+      "create": "新建角色",
+      "name": "名称",
+      "code": "编码",
+      "members": "成员数",
+      "permissions": "权限",
+      "builtin": "预置",
+      "allPermissions": "套餐内全部权限",
+      "edit": "编辑",
+      "delete": "删除",
+      "dataScopes": "数据范围",
+      "allData": "全部数据"
+    },
+    "dialog": {
+      "create": "新建角色",
+      "edit": "编辑 {name}",
+      "codeHint": "小写字母、数字与连字符，创建后不可修改",
+      "save": "保存",
+      "cancel": "取消",
+      "dataScopes": "数据范围",
+      "noScope": "未配置（不可见）"
+    },
+    "impact": {
+      "title": "确认保存对 {name} 的修改",
+      "permissions": "权限影响",
+      "permissionSummary": "{count} 名成员将失去权限（经其他角色仍持有的权限不计入）",
+      "lostPermissions": "失去的权限",
+      "affectedMembers": "受影响的成员",
+      "dataPolicies": "数据范围影响",
+      "dataPolicyNotice": "这里只列出持有该角色的成员，不判断具体数据行的变化。",
+      "dataPolicySummary": "{count} 名成员持有该角色，保存后按新的数据范围生效",
+      "membersTruncated": "仅显示前 {shown} 名，共 {total} 名",
+      "previewFailed": "无法获取影响预览，不代表没有影响。可以取消后重试，或自行判断是否继续保存。",
+      "confirm": "确认保存",
+      "continue": "仍要保存"
+    },
+    "member": {
+      "name": "成员",
+      "account": "账号",
+      "status": "状态",
+      "roles": "角色",
+      "edit": "分配角色",
+      "dialog": "为 {name} 分配角色",
+      "save": "保存",
+      "cancel": "取消"
+    },
+    "scope": {
+      "self": "本人",
+      "department": "本部门",
+      "department_and_below": "本部门及下级",
+      "all": "全部",
+      "custom": "自定义条件"
+    },
+    "condition": {
+      "and": "全部满足",
+      "or": "任一满足",
+      "negate": "取反",
+      "addRule": "添加条件",
+      "addGroup": "添加条件组",
+      "removeGroup": "删除条件组",
+      "remove": "删除",
+      "attribute": "属性",
+      "operator": "操作符",
+      "literal": "固定值",
+      "reference": "引用属性",
+      "listHint": "输入后回车，可填多个",
+      "true": "是",
+      "false": "否",
+      "incomplete": "请填完每条条件的属性、操作符与取值，条件组不能为空",
+      "groups": {
+        "resource": "数据属性",
+        "subject": "成员属性",
+        "environment": "环境"
+      },
+      "op": {
+        "eq": "等于",
+        "ne": "不等于",
+        "in": "属于",
+        "nin": "不属于",
+        "gt": "大于",
+        "gte": "大于等于",
+        "lt": "小于",
+        "lte": "小于等于",
+        "contains": "包含",
+        "is_null": "为空",
+        "under": "在部门及下级中"
+      },
+      "attr": {
+        "subject": {
+          "membershipId": "当前成员",
+          "departmentPaths": "所在部门",
+          "primaryDepartmentPath": "主部门",
+          "positionIds": "担任岗位"
+        },
+        "env": {
+          "now": "当前时间（Unix 秒）"
+        }
+      }
+    },
+    "preview": {
+      "toggle": "预览命中情况",
+      "member": "成员",
+      "addSample": "添加样例",
+      "run": "预览",
+      "result": "结果",
+      "hit": "命中",
+      "miss": "未命中"
+    }
+  },
+  "member": {
+    "nav": "成员管理",
+    "title": "成员管理",
+    "keyword": "搜索账号、昵称、邮箱或手机号",
+    "allStatuses": "全部状态",
+    "search": "搜索",
+    "invite": "邀请成员",
+    "name": "成员",
+    "account": "账号",
+    "contact": "邮箱/手机号",
+    "statusLabel": "状态",
+    "owner": "所有者",
+    "status": {
+      "invited": "邀请中",
+      "active": "正常",
+      "suspended": "停用",
+      "left": "已离开"
+    },
+    "actions": {
+      "suspend": "停用",
+      "resume": "恢复",
+      "remove": "移除",
+      "transferOwner": "转让所有者"
+    },
+    "confirm": {
+      "suspend": "停用后 {name} 将立即无法访问本租户，可随时恢复。",
+      "resume": "恢复 {name} 的成员身份，其重新登录后即可进入本租户。",
+      "remove": "移除 {name}：成员变为已离开，其角色与部门分配一并清除；邀请中的成员将撤回邀请。",
+      "transferOwner": "把所有者身份转让给 {name}，你将降为租户管理员。"
+    },
+    "inviteContact": "邮箱或手机号",
+    "inviteRoles": "预设角色",
+    "inviteDepartment": "预设主部门",
+    "inviteSubmit": "发送邀请",
+    "ok": "确定",
+    "cancel": "取消",
+    "bulk": {
+      "entry": "批量邀请",
+      "title": "批量邀请成员",
+      "template": "下载模板",
+      "templateFile": "成员批量邀请模板.xlsx",
+      "dataSheet": "成员",
+      "guideSheet": "填写说明",
+      "guide": {
+        "contact": "必填。邮箱或手机号，每行一人，不能重复。",
+        "roles": "选填。角色名称，多个用「、」分隔，不能填所有者。",
+        "department": "选填。部门从根到本级的完整名称，用「/」分隔，如：总部/研发部/后端组。"
+      },
+      "columns": {
+        "contact": "联系方式",
+        "roles": "角色",
+        "department": "主部门"
+      },
+      "choose": "选择文件",
+      "rechoose": "重新选择",
+      "rejected": {
+        "type": "只支持 .xlsx 文件",
+        "unreadable": "无法读取文件，请使用下载的模板填写",
+        "header": "表头与模板不符，请使用下载的模板填写",
+        "tooMany": "单次最多邀请 {max} 人，请拆分后分批上传"
+      },
+      "summary": "将邀请 {count} 人",
+      "problemSummary": "{count} 行有错误，不会发送",
+      "line": "行号",
+      "reason": "原因",
+      "problem": {
+        "contactRequired": "缺少联系方式",
+        "contactInvalid": "联系方式格式不正确",
+        "contactDuplicate": "与第 {line} 行重复",
+        "roleForbidden": "没有角色管理权限，不能预设角色",
+        "roleNotFound": "角色「{name}」不存在",
+        "roleAmbiguous": "有多个名为「{name}」的角色，请先在角色管理中改名",
+        "roleOwner": "不能预设所有者",
+        "departmentForbidden": "没有组织管理权限，不能预设主部门",
+        "departmentNotFound": "部门「{path}」不存在",
+        "departmentAmbiguous": "有多个路径为「{path}」的部门，请先在组织管理中改名"
+      },
+      "send": "发送邀请",
+      "progress": "已处理 {done} / {total}",
+      "outcome": {
+        "invited": "已邀请",
+        "resent": "已重发",
+        "alreadyMember": "已是成员",
+        "failed": "失败",
+        "skipped": "未处理"
+      },
+      "stop": "停止",
+      "stopping": "正在停止",
+      "skippedReason": "已停止，未发送",
+      "reasonColumn": "失败原因",
+      "downloadFailures": "下载失败清单",
+      "failureFile": "成员批量邀请失败清单.xlsx",
+      "failedRows": "失败明细",
+      "done": "完成"
+    }
+  },
+  "referenceData": {
+    "dictionary": {
+      "nav": "字典",
+      "title": "字典",
+      "service": "服务",
+      "code": "编码",
+      "name": "显示名",
+      "sort": "排序",
+      "source": "来源",
+      "status": "状态",
+      "statuses": {
+        "enabled": "启用",
+        "disabled": "已停用",
+        "retired": "已下线"
+      },
+      "custom": "自定义",
+      "builtin": "内置",
+      "readOnly": "固定字典，由服务维护，不能修改",
+      "showDisabled": "显示已停用项",
+      "nameConflict": "重名",
+      "nameConflictHint": "有可选项与其他项重名（服务新版本新增的内置项），按名称导入时无法区分，请修改其中一项的显示名",
+      "save": "保存",
+      "disable": "停用",
+      "enable": "启用",
+      "create": "新增自定义项",
+      "empty": "暂无字典",
+      "edit": "编辑",
+      "cancel": "取消"
+    },
+    "parameter": {
+      "nav": "参数",
+      "title": "参数",
+      "service": "服务",
+      "name": "参数",
+      "value": "当前值",
+      "defaultValue": "默认值",
+      "constraints": "约束",
+      "min": "最小 {value}",
+      "max": "最大 {value}",
+      "maxLength": "最长 {value} 字",
+      "dictionary": "取自字典 {value}",
+      "overridden": "已覆盖",
+      "override": "覆盖",
+      "reset": "恢复默认",
+      "empty": "没有可修改的参数",
+      "true": "是",
+      "false": "否"
+    },
+    "history": {
+      "title": "变更历史",
+      "items": "字典项",
+      "empty": "暂无变更历史",
+      "version": "版本",
+      "summary": "变更摘要",
+      "actor": "变更人",
+      "identityId": "身份 ID",
+      "unknownActor": "姓名未知",
+      "system": "系统",
+      "time": "变更时间",
+      "detail": "查看",
+      "snapshot": "历史租户覆盖快照",
+      "current": "当前生效值（查询时）",
+      "manifest": "当前服务声明（上下文）",
+      "unavailable": "当前字典已下线",
+      "inherited": "未覆盖",
+      "enabled": "启用",
+      "disabled": "停用",
+      "context": "当前值和当前服务声明仅供对照，不属于历史快照。",
+      "from": "起始版本",
+      "to": "目标版本",
+      "compare": "比较",
+      "added": "新增覆盖",
+      "removed": "移除覆盖",
+      "changed": "修改覆盖",
+      "before": "比较前",
+      "after": "比较后",
+      "unchanged": "两个版本的租户覆盖相同"
+    }
+  },
+  "forgot": {
+    "title": "找回密码",
+    "target": "已登记的邮箱或手机号",
+    "code": "验证码",
+    "next": "下一步",
+    "password": "新密码（至少 8 位）",
+    "submit": "重设密码",
+    "done": "密码已重设，所有设备上的登录已失效，请用新密码登录。"
+  },
+  "securitySettings": {
+    "nav": "安全设置",
+    "title": "安全设置",
+    "mfaRequired": "要求两步验证",
+    "mfaRequiredHint": "开启后，成员须完成两步验证才能进入本租户。",
+    "saved": "已保存"
+  },
+  "restore": {
+    "view": "记录视图",
+    "active": "未删除",
+    "deleted": "已删除",
+    "name": "名称",
+    "deletedAt": "删除时间",
+    "deletedBy": "操作人（身份 ID）",
+    "system": "系统",
+    "action": "恢复",
+    "empty": "暂无已删除记录",
+    "confirmTitle": "确认恢复",
+    "confirmMessage": "确认恢复「{name}」？",
+    "cancel": "取消",
+    "succeeded": "恢复成功"
+  }
+}

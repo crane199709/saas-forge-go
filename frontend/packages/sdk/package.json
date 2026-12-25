@@ -1,0 +1,40 @@
+{
+  "name": "@crane199709/sdk",
+  "version": "0.3.0-SNAPSHOT",
+  "description": "SaaS Forge 前端 SDK：登录、Token 刷新、租户切换、请求拦截与权限指令",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "publishConfig": {
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "generate:openapi": "node scripts/generate-openapi.ts",
+    "check:openapi": "node scripts/generate-openapi.ts --check"
+  },
+  "peerDependencies": {
+    "vue": "^3.5.44"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "openapi-typescript": "^7.13.0",
+    "typescript": "5.9.3",
+    "vitest": "5.0.5",
+    "vue": "3.5.44"
+  },
+  "dependencies": {
+    "openapi-fetch": "^0.17.0"
+  }
+}

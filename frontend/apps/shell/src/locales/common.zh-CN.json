@@ -1,0 +1,135 @@
+{
+  "app": {
+    "product": "SaaS Forge"
+  },
+  "auth": {
+    "password": "密码",
+    "login": "登录",
+    "failed": "登录会话已失效，请重新登录",
+    "backToLogin": "返回登录"
+  },
+  "error": {
+    "unknown": "请求失败，请稍后重试"
+  },
+  "audit": {
+    "from": "开始时间",
+    "to": "结束时间",
+    "actor": "操作人",
+    "action": "动作",
+    "resourceType": "对象类型",
+    "resourceId": "对象标识",
+    "search": "查询",
+    "time": "时间",
+    "resource": "对象",
+    "categoryLabel": "类别",
+    "outcomeLabel": "结果",
+    "system": "系统",
+    "empty": "没有符合条件的审计记录",
+    "category": {
+      "login": "登录",
+      "permission": "权限变更",
+      "operation": "业务操作"
+    },
+    "outcome": {
+      "success": "成功",
+      "failure": "失败"
+    }
+  },
+  "mfa": {
+    "bindTitle": "绑定验证器",
+    "bindScan": "用验证器应用（如 Google Authenticator、Microsoft Authenticator）扫描二维码，或手动输入密钥：",
+    "qrAlt": "验证器绑定二维码",
+    "secret": "密钥",
+    "bindCode": "验证器显示的首个动态码",
+    "bindConfirm": "确认绑定"
+  },
+  "errorCode": {
+    "auth": {
+      "locked": "登录失败次数过多，已临时锁定，请稍后再试",
+      "lockedFor": "登录失败次数过多，已临时锁定，请 {minutes} 分钟后再试",
+      "mfaExpired": "验证已超时，请重新登录",
+      "mfaRequired": "该租户要求两步验证，请先绑定验证器"
+    },
+    "password": {
+      "tooShort": "密码太短",
+      "tooLong": "密码太长",
+      "tooCommon": "该密码过于常见，容易被猜中，请换一个",
+      "sameAsIdentifier": "密码不能与账号、邮箱或手机号相同",
+      "currentInvalid": "原密码错误",
+      "resetExpired": "重设已超时或已完成，请重新获取验证码",
+      "mfaRequired": "该账号已绑定验证器，请输入动态码或恢复码"
+    },
+    "mfa": {
+      "notBound": "尚未绑定验证器",
+      "codeInvalid": "动态码错误或已使用，请输入验证器上的最新动态码",
+      "recoveryCodeInvalid": "恢复码错误或已使用",
+      "bindingExpired": "绑定已超时，请重新开始"
+    },
+    "task": {
+      "alreadyRunning": "任务已在运行，请等待当前运行结束后重试",
+      "tenantNotEligible": "该租户不处于试用或正常状态，无法重跑"
+    }
+  },
+  "account": {
+    "title": "账号安全",
+    "password": {
+      "title": "修改密码",
+      "current": "原密码",
+      "new": "新密码（至少 8 位）",
+      "submit": "修改密码",
+      "done": "密码已修改，其他设备上的登录已失效。"
+    },
+    "mfa": {
+      "code": "当前动态码"
+    }
+  },
+  "menuLayout": {
+    "title": "菜单管理",
+    "retry": "重试",
+    "resetTitle": "恢复默认导航",
+    "resetConfirm": "恢复默认",
+    "cancel": "取消"
+  },
+  "dataSecurity": {
+    "title": "数据安全",
+    "refresh": "刷新",
+    "retry": "重试",
+    "empty": "暂无已登记的敏感字段",
+    "service": "服务",
+    "path": "字段路径",
+    "grade": "数据分级",
+    "effectiveRule": "生效规则",
+    "status": "状态",
+    "export": "导出",
+    "allowed": "允许导出",
+    "blocked": "禁止导出",
+    "preview": "预览",
+    "grades": {
+      "L1": "L1 公开",
+      "L2": "L2 内部",
+      "L3": "L3 敏感",
+      "L4": "L4 极敏感"
+    },
+    "statuses": {
+      "active": "生效中",
+      "missing-rule": "缺少规则"
+    },
+    "setRule": "设置规则",
+    "reset": "恢复默认",
+    "overridden": "租户覆盖",
+    "rule": "脱敏规则",
+    "previewTitle": "脱敏预览",
+    "sample": "样例值",
+    "result": "脱敏结果",
+    "previewFailed": "预览失败，请重试",
+    "cancel": "取消",
+    "save": "保存",
+    "close": "关闭",
+    "previewErrors": {
+      "invalidRule": "规则无效，请选择其他规则",
+      "unknownStrategy": "规则使用了不支持的策略，请联系平台管理员",
+      "unchanged": "规则未改变样例值，请调整样例或规则",
+      "unknown": "预览失败，请稍后重试"
+    }
+  }
+}

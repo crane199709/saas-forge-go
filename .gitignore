@@ -39,5 +39,22 @@ coverage/
 logs/
 *.log
 
+# ---- Node / pnpm / Vite（frontend/）----
+node_modules/
+dist-v2/
+dist-ssr/
+.vite/
+*.local
+.pnpm-store/
+.eslintcache
+.stylelintcache
+*.tsbuildinfo
+
+# ---- Playwright ----
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
+
 # ---- 本地运行数据（deploy/docker-compose 挂载卷）----
 deploy/data/

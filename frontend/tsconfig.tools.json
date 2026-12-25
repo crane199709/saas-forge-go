@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": { "types": ["node"] },
+  "include": [
+    "e2e/**/*.ts",
+    "playwright*.config.ts",
+    "federation.shared.ts",
+    "apps/*/vite.config.ts",
+    "packages/sdk/scripts/**/*.ts",
+    "packages/ui/scripts/**/*.ts"
+  ]
+}

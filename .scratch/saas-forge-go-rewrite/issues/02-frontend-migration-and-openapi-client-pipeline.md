@@ -6,7 +6,7 @@
 
 **Status:** ready-for-agent
 
-- [ ] 现有前端工作区（运营端/租户端 Shell App、`demo-sub-app`、共享 SDK/UI/Sub-App 工具包）已迁入并在本仓库独立安装依赖、构建与运行单测通过
-- [ ] 前端共享 SDK 具备从 OpenAPI 3.1 规范自动生成 TypeScript 类型与强类型客户端的命令，不再依赖手写业务接口 DTO
-- [ ] 前端统一请求客户端原生支持直出资源 JSON、`204 No Content` 响应、扩展 RFC 9457 Problem Details 错误解包（提取点分 `Error Code`、`user_tip`、`trace_id` 与字段 `errors`）以及读取响应头 `X-Trace-Id`
-- [ ] 前端类型检查、单元测试、格式与样式检查以及构建在基线状态下全部通过
+- [x] 现有前端工作区（运营端/租户端 Shell App、`demo-sub-app`、共享 SDK/UI/Sub-App 工具包）已迁入并在本仓库独立安装依赖、构建与运行单测通过
+- [x] 前端共享 SDK 具备从 OpenAPI 3.1 规范自动生成 TypeScript 类型与强类型客户端的命令，不再依赖手写业务接口 DTO
+- [x] 前端统一请求客户端原生支持直出资源 JSON、`204 No Content` 响应、扩展 RFC 9457 Problem Details 错误解包（提取点分 `Error Code`、`user_tip`、`trace_id` 与字段 `errors`）以及读取响应头 `X-Trace-Id`
+- [x] 前端类型检查、单元测试、格式与样式检查以及构建在基线状态下全部通过

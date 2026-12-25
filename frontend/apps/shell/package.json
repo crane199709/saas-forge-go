@@ -1,0 +1,43 @@
+{
+  "name": "@forge/shell",
+  "version": "0.3.0-SNAPSHOT",
+  "private": true,
+  "description": "SaaS Forge 统一 Shell App（平台控制台与租户端双入口）",
+  "type": "module",
+  "scripts": {
+    "dev:platform": "vite -c vite.platform.config.ts",
+    "dev:tenant": "vite -c vite.tenant.config.ts",
+    "build:platform": "vite build -c vite.platform.config.ts",
+    "build:tenant": "vite build -c vite.tenant.config.ts",
+    "build": "vue-tsc --noEmit && pnpm build:platform && pnpm build:tenant",
+    "preview:platform": "vite preview -c vite.platform.config.ts",
+    "preview:tenant": "vite preview -c vite.tenant.config.ts",
+    "typecheck": "vue-tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@crane199709/sdk": "workspace:*",
+    "@crane199709/ui": "workspace:*",
+    "@module-federation/runtime": "2.9.2",
+    "element-plus": "2.14.7",
+    "pinia": "4.1.0",
+    "qrcode": "1.5.4",
+    "read-excel-file": "9.3.12",
+    "vue": "3.5.44",
+    "vue-i18n": "11.4.16",
+    "vue-router": "5.4.0",
+    "write-excel-file": "4.1.1"
+  },
+  "devDependencies": {
+    "@types/qrcode": "1.5.5",
+    "@vitejs/plugin-vue": "6.0.10",
+    "@vue/test-utils": "2.5.1",
+    "jsdom": "30.1.3",
+    "typescript": "5.9.3",
+    "unplugin-element-plus": "0.11.2",
+    "unplugin-vue-components": "32.1.0",
+    "vite": "8.3.5",
+    "vitest": "5.0.5",
+    "vue-tsc": "3.3.13"
+  }
+}
