@@ -18,7 +18,6 @@ export interface ProblemFieldError {
   field: string
   code: string
   user_tip?: string
-  message?: string
 }
 
 /** 扩展 RFC 9457 Problem Details 错误响应体（ADR-0005）。 */
@@ -67,20 +66,6 @@ export interface ApiResponse<T> {
 export interface Page<T> {
   items: T[]
   page: PageMeta
-}
-
-/** 新 REST 契约分页元数据（`snake_case`，ADR-0005）。 */
-export interface RestPageMeta {
-  number: number
-  size: number
-  total: number
-  has_more: boolean
-}
-
-/** 新 REST 契约直出列表响应结构（ADR-0005）。 */
-export interface RestPage<T> {
-  items: T[]
-  page: RestPageMeta
 }
 
 /**
@@ -133,7 +118,7 @@ export async function readEnvelope<T>(response: Response): Promise<ApiResponse<T
   if (!isEnvelope(body)) {
     throw invalidResponse(response, 'Response is not an API envelope')
   }
-  if (body.code !== 'ok') throw new ApiError(body, retryAfter(response))
+  if (body.code !== 'ok') throw new ApiError(body, readRetryAfter(response))
   return body as ApiResponse<T>
 }
 
@@ -147,20 +132,29 @@ export async function readPage<T>(response: Response): Promise<Page<T>> {
   return { items: body.data, page }
 }
 
-// 只接受秒数形式；HTTP 日期形式的 Retry-After 本项目不使用。
-function retryAfter(response: Response): number | undefined {
-  const value = response.headers.get('Retry-After')
-  return value !== null && /^\d+$/.test(value) ? Number(value) : undefined
+/** 从响应头读取 `X-Trace-Id`，缺失或纯空白时返回 `undefined`。 */
+export function readTraceId(response: Response): string | undefined {
+  const value = response.headers.get('X-Trace-Id')?.trim()
+  return value ? value : undefined
+}
+
+/** 读取秒数形式的 `Retry-After`；HTTP 日期形式本项目不使用。 */
+export function readRetryAfter(response: Response): number | undefined {
+  const value = response.headers.get('Retry-After')?.trim()
+  return value && /^\d+$/.test(value) ? Number(value) : undefined
 }
 
 function invalidResponse(response: Response, errorMessage: string, traceId?: string) {
-  // 网关回写的响应头是非信封响应唯一可用的排障线索。
-  return new ApiError({
-    code: 'system.error',
-    httpStatus: response.status,
-    errorMessage,
-    traceId: traceId ?? response.headers.get('X-Trace-Id') ?? undefined,
-  })
+  // 网关回写的响应头是非结构化响应唯一可用的排障线索。
+  return new ApiError(
+    {
+      code: 'system.error',
+      httpStatus: response.status,
+      errorMessage,
+      traceId: traceId ?? readTraceId(response),
+    },
+    readRetryAfter(response),
+  )
 }
 
 function isEnvelope(body: unknown): body is ApiResponse<unknown> {

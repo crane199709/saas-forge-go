@@ -15,7 +15,7 @@ export type {
   SubAppEntry,
   TenantAccess,
 } from './access'
-export { ApiError } from './api'
+export { ApiError, readTraceId } from './api'
 export type {
   ApiErrorInit,
   ApiResponse,
@@ -24,14 +24,11 @@ export type {
   PageMeta,
   ProblemDetails,
   ProblemFieldError,
-  RestPage,
-  RestPageMeta,
 } from './api'
 export {
   createApiClient,
   createForgeApiClient,
   parseProblemDetails,
-  readTraceId,
   toProblemApiError,
 } from './rest'
 export type { ApiCallResult, ApiClient, ApiClientOptions } from './rest'

@@ -274,4 +274,70 @@ describe('createForgeApiClient (OpenAPI 3.1 REST client)', () => {
     expect(emptyErr.httpStatus).toBe(503)
     expect(emptyErr.traceId).toBe('trace-503')
   })
+
+  it('空串或纯空白的 user_tip 与 detail 归一化为 undefined，且以 HTTP response.status 为权威状态码', async () => {
+    const client = createForgeApiClient({
+      baseUrl: 'https://forge.test/api',
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            title: 'Unauthorized',
+            status: 50001,
+            detail: '   ',
+            code: 'auth.expired',
+            user_tip: '   ',
+            errors: [
+              { field: '  ', code: 'field.invalid', user_tip: 'ignored' },
+              { field: 'code', code: 'field.required', user_tip: '  ' },
+            ],
+          }),
+          {
+            status: 401,
+            headers: {
+              'Content-Type': 'application/problem+json',
+              'X-Trace-Id': 'trace-401',
+            },
+          },
+        ),
+    })
+
+    await expect(client.GET('/platform/v1/tenants')).rejects.toMatchObject({
+      code: 'auth.expired',
+      httpStatus: 401,
+      userTip: undefined,
+      detail: undefined,
+      errorMessage: 'Unauthorized',
+      traceId: 'trace-401',
+      errors: [{ field: 'code', code: 'field.required', userTip: '' }],
+    })
+  })
+
+  it('非 Problem Details 的普通 JSON 对象（如仅含 status: 0）兜底为 system.error 且保留 HTTP 状态码', async () => {
+    const response = new Response(JSON.stringify({ status: 0 }), {
+      status: 500,
+      headers: { 'Content-Type': 'application/json', 'X-Trace-Id': 'trace-500' },
+    })
+
+    const err = await parseProblemDetails(response)
+    expect(err.code).toBe('system.error')
+    expect(err.httpStatus).toBe(500)
+    expect(err.traceId).toBe('trace-500')
+  })
+
+  it('配置 getAccessToken 时拒绝向非 baseUrl 同源地址发送请求以防凭证泄露', async () => {
+    let called = false
+    const client = createForgeApiClient({
+      baseUrl: 'https://forge.test/api',
+      getAccessToken: () => 'secret-token',
+      fetch: async () => {
+        called = true
+        return new Response(null, { status: 200 })
+      },
+    })
+
+    await expect(
+      client.GET('/platform/v1/tenants', { baseUrl: 'https://evil.example/api' }),
+    ).rejects.toThrow('auth.invalidPath')
+    expect(called).toBe(false)
+  })
 })

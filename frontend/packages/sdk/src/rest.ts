@@ -4,9 +4,15 @@ import createClient, {
   type ClientPathsWithMethod,
   type FetchResponse,
   type MaybeOptionalInit,
-  type Middleware,
 } from 'openapi-fetch'
-import { ApiError, type FieldError, type ProblemDetails, type ProblemFieldError } from './api'
+import {
+  ApiError,
+  readRetryAfter,
+  readTraceId,
+  type FieldError,
+  type ProblemDetails,
+  type ProblemFieldError,
+} from './api'
 import type { paths as ForgeApiPaths } from './generated/openapi'
 
 type HttpMethod = 'get' | 'put' | 'post' | 'delete' | 'options' | 'head' | 'patch' | 'trace'
@@ -42,6 +48,7 @@ type ApiClientMethod<Paths extends Record<string, any>, Method extends HttpMetho
 
 /** OpenAPI 3.1 驱动的强类型 REST 客户端。 */
 export interface ApiClient<Paths extends Record<string, any>> {
+  /** 底层 `openapi-fetch` 实例，用于注册自定义中间件或流式读取。 */
   readonly raw: Client<Paths>
   GET: ApiClientMethod<Paths, 'get'>
   POST: ApiClientMethod<Paths, 'post'>
@@ -50,37 +57,32 @@ export interface ApiClient<Paths extends Record<string, any>> {
   DELETE: ApiClientMethod<Paths, 'delete'>
   HEAD: ApiClientMethod<Paths, 'head'>
   OPTIONS: ApiClientMethod<Paths, 'options'>
-  use: (...middleware: Middleware[]) => void
-  eject: (...middleware: Middleware[]) => void
 }
 
 /** 创建 OpenAPI 3.1 客户端的配置项。 */
 export interface ApiClientOptions extends ClientOptions {
-  /** 提供当前有效的 Bearer Access Token；未设置请求头 `Authorization` 时自动注入。 */
+  /** 提供当前有效的 Bearer Access Token；仅向与 `baseUrl`（或当前页面）同源的请求自动注入。 */
   getAccessToken?: () => string | undefined
 }
 
-/** 从响应头读取 `X-Trace-Id`，空值或纯空白返回 `undefined`。 */
-export function readTraceId(response: Response): string | undefined {
-  const value = response.headers.get('X-Trace-Id')?.trim()
-  return value ? value : undefined
-}
-
-/** 从响应头读取秒数形式的 `Retry-After`；非纯数字或缺失时返回 `undefined`。 */
-function readRetryAfter(response: Response): number | undefined {
-  const value = response.headers.get('Retry-After')?.trim()
-  return value && /^\d+$/.test(value) ? Number(value) : undefined
+function nonEmpty(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed ? trimmed : undefined
 }
 
 function isProblemObject(value: unknown): value is ProblemDetails {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
   const candidate = value as Record<string, unknown>
   return (
-    typeof candidate.code === 'string' ||
-    typeof candidate.title === 'string' ||
-    typeof candidate.detail === 'string' ||
-    typeof candidate.status === 'number'
+    nonEmpty(candidate.code) !== undefined ||
+    nonEmpty(candidate.title) !== undefined ||
+    nonEmpty(candidate.detail) !== undefined
   )
+}
+
+function isValidHttpStatus(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 100 && value <= 599
 }
 
 function normalizeFieldErrors(raw: unknown): FieldError[] | undefined {
@@ -88,17 +90,11 @@ function normalizeFieldErrors(raw: unknown): FieldError[] | undefined {
   const items: FieldError[] = []
   for (const entry of raw) {
     if (typeof entry !== 'object' || entry === null) continue
-    const item = entry as Partial<ProblemFieldError> & { userTip?: unknown }
-    if (typeof item.field !== 'string' || typeof item.code !== 'string') continue
-    const tip =
-      typeof item.user_tip === 'string'
-        ? item.user_tip
-        : typeof item.userTip === 'string'
-          ? item.userTip
-          : typeof item.message === 'string'
-            ? item.message
-            : ''
-    items.push({ field: item.field, code: item.code, userTip: tip })
+    const item = entry as Partial<ProblemFieldError>
+    const field = nonEmpty(item.field)
+    const code = nonEmpty(item.code)
+    if (!field || !code) continue
+    items.push({ field, code, userTip: nonEmpty(item.user_tip) ?? '' })
   }
   return items.length > 0 ? items : undefined
 }
@@ -109,31 +105,25 @@ export function toProblemApiError(body: unknown, response: Response): ApiError {
   const retryAfter = readRetryAfter(response)
 
   if (isProblemObject(body)) {
-    const code =
-      typeof body.code === 'string' && body.code.trim() ? body.code.trim() : 'system.error'
-    const httpStatus = typeof body.status === 'number' ? body.status : response.status
-    const traceId =
-      typeof body.trace_id === 'string' && body.trace_id.trim()
-        ? body.trace_id.trim()
-        : headerTraceId
-    const userTip = typeof body.user_tip === 'string' ? body.user_tip : undefined
-    const detail = typeof body.detail === 'string' ? body.detail : undefined
-    const title = typeof body.title === 'string' ? body.title : undefined
-    const type = typeof body.type === 'string' ? body.type : undefined
-    const instance = typeof body.instance === 'string' ? body.instance : undefined
+    const code = nonEmpty(body.code) ?? 'system.error'
+    // RFC 9457 §3.1.2：HTTP 响应行状态码为权威值，仅在其缺失（如 0）时参考响应体中的有效状态码。
+    const httpStatus = isValidHttpStatus(response.status)
+      ? response.status
+      : isValidHttpStatus(body.status)
+        ? body.status
+        : response.status
 
     return new ApiError(
       {
         code,
         httpStatus,
-        errorMessage: detail ?? title,
-        userTip,
-        traceId,
+        userTip: nonEmpty(body.user_tip),
+        traceId: nonEmpty(body.trace_id) ?? headerTraceId,
         errors: normalizeFieldErrors(body.errors),
-        type,
-        title,
-        detail,
-        instance,
+        type: nonEmpty(body.type),
+        title: nonEmpty(body.title),
+        detail: nonEmpty(body.detail),
+        instance: nonEmpty(body.instance),
       },
       retryAfter,
     )
@@ -143,8 +133,7 @@ export function toProblemApiError(body: unknown, response: Response): ApiError {
     {
       code: 'system.error',
       httpStatus: response.status,
-      errorMessage:
-        typeof body === 'string' && body.trim() ? body.trim() : response.statusText || undefined,
+      errorMessage: nonEmpty(body) ?? nonEmpty(response.statusText),
       traceId: headerTraceId,
     },
     retryAfter,
@@ -169,6 +158,29 @@ export async function parseProblemDetails(response: Response): Promise<ApiError>
   return toProblemApiError(body, response)
 }
 
+function resolveAllowedOrigin(baseUrl: string): string | undefined {
+  const pageOrigin =
+    typeof globalThis.location === 'object' ? globalThis.location.origin : undefined
+  try {
+    return new URL(baseUrl, pageOrigin).origin
+  } catch {
+    return pageOrigin
+  }
+}
+
+function assertAllowedTokenOrigin(requestUrl: string, allowedOrigin: string | undefined): void {
+  if (!allowedOrigin) return
+  let targetOrigin: string
+  try {
+    targetOrigin = new URL(requestUrl, allowedOrigin).origin
+  } catch {
+    throw new Error('auth.invalidPath')
+  }
+  if (targetOrigin !== allowedOrigin) {
+    throw new Error('auth.invalidPath')
+  }
+}
+
 /**
  * 基于 OpenAPI 3.1 生成的 `paths` 类型创建统一 REST 客户端：
  * - 直出资源 JSON 与 `204 No Content` 响应
@@ -179,11 +191,18 @@ export function createApiClient<Paths extends Record<string, any>>(
   options: ApiClientOptions = {},
 ): ApiClient<Paths> {
   const { getAccessToken, baseUrl = '/api', ...clientOptions } = options
-  const raw = createClient<Paths>({ baseUrl, ...clientOptions })
+  const allowedOrigin = resolveAllowedOrigin(baseUrl)
+  const raw = createClient<Paths>({
+    baseUrl,
+    credentials: 'omit',
+    redirect: 'error',
+    ...clientOptions,
+  })
 
   if (getAccessToken) {
     raw.use({
       onRequest({ request }) {
+        assertAllowedTokenOrigin(request.url, allowedOrigin)
         if (!request.headers.has('Authorization')) {
           const token = getAccessToken()
           if (token) request.headers.set('Authorization', `Bearer ${token}`)
@@ -217,8 +236,6 @@ export function createApiClient<Paths extends Record<string, any>>(
     DELETE: wrap('delete'),
     HEAD: wrap('head'),
     OPTIONS: wrap('options'),
-    use: (...middleware) => raw.use(...middleware),
-    eject: (...middleware) => raw.eject(...middleware),
   }
 }
 

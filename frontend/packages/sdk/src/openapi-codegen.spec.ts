@@ -55,4 +55,33 @@ describe('OpenAPI 3.1 TypeScript codegen pipeline', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('支持经 INIT_CWD 解析相对路径、忽略 -- 分隔符并拒绝缺失参数值的选项', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'forge-openapi-cwd-'))
+    try {
+      const schemaCopy = join(dir, 'custom.json')
+      await writeFile(schemaCopy, await readFile(defaultSchema, 'utf8'), 'utf8')
+
+      const generate = spawnSync(
+        process.execPath,
+        [generatorScript, '--', '--input', './custom.json', '--output', './out/api.ts'],
+        {
+          cwd: sdkRoot,
+          env: { ...process.env, INIT_CWD: dir },
+          encoding: 'utf8',
+        },
+      )
+      expect(generate.status, generate.stderr).toBe(0)
+      expect(await readFile(join(dir, 'out/api.ts'), 'utf8')).toContain('export interface paths')
+
+      const missingValue = spawnSync(process.execPath, [generatorScript, '--input', '--check'], {
+        cwd: sdkRoot,
+        encoding: 'utf8',
+      })
+      expect(missingValue.status).not.toBe(0)
+      expect(missingValue.stderr).toContain('Missing value for --input')
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })

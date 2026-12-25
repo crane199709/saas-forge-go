@@ -13,32 +13,56 @@ interface CliOptions {
   check: boolean
 }
 
+function callerWorkingDir(): string {
+  return process.env.INIT_CWD ? resolve(process.env.INIT_CWD) : process.cwd()
+}
+
+function readOptionValue(argv: string[], index: number, flag: string): string {
+  const next = argv[index + 1]
+  if (!next || next.startsWith('-')) {
+    throw new Error(`Missing value for ${flag}`)
+  }
+  return next
+}
+
+function resolveUserPath(value: string, cwd: string): string {
+  if (/^https?:\/\//i.test(value)) return value
+  return resolve(cwd, value)
+}
+
 function parseArgs(argv: string[]): CliOptions {
-  let input = process.env.FORGE_OPENAPI_SPEC ?? defaultInput
+  const cwd = callerWorkingDir()
+  let input = process.env.FORGE_OPENAPI_SPEC
+    ? resolveUserPath(process.env.FORGE_OPENAPI_SPEC, cwd)
+    : defaultInput
   let output = defaultOutput
   let check = false
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
-    if (arg === '--check') {
+    if (arg === '--') {
+      continue
+    } else if (arg === '--check') {
       check = true
-    } else if (arg === '--input' && argv[i + 1]) {
-      input = argv[++i]!
-    } else if (arg === '--output' && argv[i + 1]) {
-      output = argv[++i]!
+    } else if (arg === '--input') {
+      input = resolveUserPath(readOptionValue(argv, i, '--input'), cwd)
+      i++
+    } else if (arg === '--output') {
+      output = resolve(cwd, readOptionValue(argv, i, '--output'))
+      i++
     } else if (!arg.startsWith('-')) {
-      input = arg
+      input = resolveUserPath(arg, cwd)
     } else {
       throw new Error(`Unknown argument: ${arg}`)
     }
   }
 
-  return { input, output: resolve(process.cwd(), output), check }
+  return { input, output, check }
 }
 
 function toSource(input: string): URL {
   if (/^https?:\/\//i.test(input)) return new URL(input)
-  return pathToFileURL(resolve(process.cwd(), input))
+  return pathToFileURL(resolve(callerWorkingDir(), input))
 }
 
 export async function generateOpenApiTypes(input: string): Promise<string> {

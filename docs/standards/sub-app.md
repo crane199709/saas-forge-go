@@ -6,13 +6,11 @@
 
 ## 接口入口
 
-业务请求经共享 SDK 的 `client.api()` / `client.page()`，源码仍使用网关路径（如 `/orders/orders`）；SDK 强制添加 `/api`，Shell 剥离入口段后转发网关。开发 Shell、生产 Shell 与独立宿主固定代理 `/api` 和 `/iam`，新增服务不追加代理配置；Sub-App 配置不再接受 `apiPrefixes`。登录、OAuth2 回调与 Refresh 保持 `/iam` 原路径及 Cookie 语义。Shell、SDK 与 sub-app-kit 须配套升级，跨源业务路径仍拒绝。
+对外业务接口统一采用 `/<service_prefix>/v1/<plural-kebab-resources>` 与 `snake_case` 字段，响应直出资源 JSON（列表返回 `{ items, page: { number, size, total, has_more } }`，删除返回 `204 No Content`），失败返回扩展 RFC 9457 Problem Details（`application/problem+json`）并在所有响应头携带 `X-Trace-Id`。`@crane199709/sdk` 的接口类型与强类型请求客户端通过 `pnpm generate:openapi` 由后端 Go `huma` 导出的 OpenAPI 3.1 规范自动生成（基于 `openapi-typescript` 与 `openapi-fetch`），禁止手写业务接口 DTO；业务请求经共享 SDK 的 `createApiClient`（及既有过渡期调用）走同源 `/api` API Entry，Shell 剥离入口段后转发 `forge-gateway`。开发 Shell、生产 Shell 与独立宿主固定代理 `/api` 和 `/iam`，新增服务不追加代理配置；Sub-App 配置不再接受 `apiPrefixes`。登录、OAuth2 回调与 Refresh 保持 `/iam` 原路径与 OAuth2 PKCE + Bearer Token 语义。Shell、SDK 与 sub-app-kit 须配套升级，跨源业务路径仍拒绝。
 
-后端服务统一通过自己的 `FORGE_OPS_TOKEN`、`FORGE_MANIFEST_TOKEN` 配置凭证，Platform 的运维映射集中维护。Sub-App 继续使用 Shell 提供的用户会话；服务端凭证不进入 Vite 环境变量、浏览器配置或联邦产物。
+后端 Business Service 通过独立运维令牌与 `Service Credential` 完成运维访问与 Resource Manifest 上报，Platform 的运维映射集中维护。Sub-App 继续使用 Shell 提供的用户会话；服务端凭证不进入 Vite 环境变量、浏览器配置或联邦产物。
 
-配套 Business Service 以 `forge-dependencies` 为父 POM，继承构建期中间件依赖门禁，通过受支持的后端 starter 接入中间件；Sub-App 通过上述 HTTP 入口使用这些能力。
-
-配套 Java 服务的 `if`、`else`、`for`、`while`、`do-while` 语句体必须加大括号，由后端 `./mvnw validate` 中的 Checkstyle `NeedBraces` 检查生产与测试代码。
+配套 Business Service 基于 Go 1.27 与 Forge SDK（按能力按需导入子包）构建，受 `golangci-lint`（含 `depguard` 包边界规则）与 `sqlc verify` 守卫；Sub-App 通过上述 HTTP/OpenAPI 3.1 契约消费后端能力。
 
 ## 权限动作
 
@@ -197,4 +195,4 @@ Theme Token 保留现有名称与 primitive / semantic / component 三层归属�
 
 ## 平台版本升级
 
-已有工程升级时先读平台 [CHANGELOG.md](https://github.com/crane199709/saas-forge/blob/main/CHANGELOG.md)（0.2.0 历史清单见 [0.2.0 集中升级清单](https://github.com/crane199709/saas-forge/blob/main/docs/upgrading-v020.md)），按实际能力审阅同版本参考工程差异，保留业务代码、自定义配置和已执行迁移；规范副本与 Agent 说明从参考工程合并。
+已有工程升级时先读平台 [CHANGELOG.md](https://github.com/crane199709/saas-forge-go/blob/main/CHANGELOG.md)，按实际能力审阅同版本参考工程差异，保留业务代码、自定义配置和已执行迁移；规范副本与 Agent 说明从参考工程合并。
