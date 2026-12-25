@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/crane199709/saas-forge-go/sdk/auth"
 	"github.com/crane199709/saas-forge-go/sdk/authctx"
 	"github.com/crane199709/saas-forge-go/sdk/db"
 	"github.com/crane199709/saas-forge-go/services/forge-core/internal/iam/internal/sqlcgen"
@@ -136,15 +137,7 @@ func (s *Store) GetOperatorByLogin(ctx context.Context, login string) (OperatorR
 		}
 		return OperatorRecord{}, fmt.Errorf("iam: get operator by login: %w", err)
 	}
-	return OperatorRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: row.PasswordHash,
-		Status:       row.Status,
-		Version:      row.Version,
-	}, nil
+	return mapOperator(row.ID, row.Username, row.Email, row.DisplayName, row.PasswordHash, row.Status, row.Version), nil
 }
 
 // GetOperatorByID 按主键查询 Platform Realm Operator。
@@ -156,15 +149,7 @@ func (s *Store) GetOperatorByID(ctx context.Context, id uuid.UUID) (OperatorReco
 		}
 		return OperatorRecord{}, fmt.Errorf("iam: get operator by id: %w", err)
 	}
-	return OperatorRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: row.PasswordHash,
-		Status:       row.Status,
-		Version:      row.Version,
-	}, nil
+	return mapOperator(row.ID, row.Username, row.Email, row.DisplayName, row.PasswordHash, row.Status, row.Version), nil
 }
 
 // GetIdentityByLogin 在受控认证发现连接上按用户名或邮箱查询全局 Identity。
@@ -176,14 +161,7 @@ func (s *Store) GetIdentityByLogin(ctx context.Context, login string) (IdentityR
 		}
 		return IdentityRecord{}, fmt.Errorf("iam: get identity by login: %w", err)
 	}
-	return IdentityRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: row.PasswordHash,
-		Status:       row.Status,
-	}, nil
+	return mapIdentity(row.ID, row.Username, row.Email, row.DisplayName, row.PasswordHash, row.Status), nil
 }
 
 // GetIdentityByID 在受控认证发现连接上按主键查询全局 Identity。
@@ -195,14 +173,7 @@ func (s *Store) GetIdentityByID(ctx context.Context, id uuid.UUID) (IdentityReco
 		}
 		return IdentityRecord{}, fmt.Errorf("iam: get identity by id: %w", err)
 	}
-	return IdentityRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: row.PasswordHash,
-		Status:       row.Status,
-	}, nil
+	return mapIdentity(row.ID, row.Username, row.Email, row.DisplayName, row.PasswordHash, row.Status), nil
 }
 
 // ListAccessibleMemberships 在受控只读认证发现事务内列出指定 Identity 可进入的全部有效 Membership。
@@ -215,18 +186,10 @@ func (s *Store) ListAccessibleMemberships(ctx context.Context, identityID uuid.U
 		}
 		result = make([]MembershipSummary, 0, len(rows))
 		for _, r := range rows {
-			result = append(result, MembershipSummary{
-				MembershipID: r.ID,
-				TenantID:     r.TenantID,
-				IdentityID:   r.IdentityID,
-				DisplayName:  r.DisplayName,
-				Status:       r.Status,
-				Version:      r.Version,
-				IsOwner:      r.IsOwner,
-				TenantCode:   r.TenantCode,
-				TenantName:   r.TenantName,
-				TenantStatus: r.TenantStatus,
-			})
+			result = append(result, mapMembership(
+				r.ID, r.TenantID, r.IdentityID, r.DisplayName, r.Status, r.Version, r.IsOwner,
+				r.TenantCode, r.TenantName, r.TenantStatus,
+			))
 		}
 		return nil
 	})
@@ -247,18 +210,10 @@ func (s *Store) GetMembershipForIdentityByID(ctx context.Context, identityID, me
 			}
 			return fmt.Errorf("iam: get membership by id: %w", err)
 		}
-		result = MembershipSummary{
-			MembershipID: r.ID,
-			TenantID:     r.TenantID,
-			IdentityID:   r.IdentityID,
-			DisplayName:  r.DisplayName,
-			Status:       r.Status,
-			Version:      r.Version,
-			IsOwner:      r.IsOwner,
-			TenantCode:   r.TenantCode,
-			TenantName:   r.TenantName,
-			TenantStatus: r.TenantStatus,
-		}
+		result = mapMembership(
+			r.ID, r.TenantID, r.IdentityID, r.DisplayName, r.Status, r.Version, r.IsOwner,
+			r.TenantCode, r.TenantName, r.TenantStatus,
+		)
 		return nil
 	})
 	return result, err
@@ -278,18 +233,10 @@ func (s *Store) GetMembershipForIdentityByTenant(ctx context.Context, identityID
 			}
 			return fmt.Errorf("iam: get membership by tenant: %w", err)
 		}
-		result = MembershipSummary{
-			MembershipID: r.ID,
-			TenantID:     r.TenantID,
-			IdentityID:   r.IdentityID,
-			DisplayName:  r.DisplayName,
-			Status:       r.Status,
-			Version:      r.Version,
-			IsOwner:      r.IsOwner,
-			TenantCode:   r.TenantCode,
-			TenantName:   r.TenantName,
-			TenantStatus: r.TenantStatus,
-		}
+		result = mapMembership(
+			r.ID, r.TenantID, r.IdentityID, r.DisplayName, r.Status, r.Version, r.IsOwner,
+			r.TenantCode, r.TenantName, r.TenantStatus,
+		)
 		return nil
 	})
 	return result, err
@@ -316,7 +263,7 @@ func (s *Store) CreateOperator(ctx context.Context, p CreateOperatorParams) (Ope
 	}
 	status := p.Status
 	if status == "" {
-		status = "active"
+		status = auth.OperatorStatusActive
 	}
 	row, err := sqlcgen.New(s.appPool).CreateOperator(ctx, sqlcgen.CreateOperatorParams{
 		ID:           id,
@@ -334,15 +281,7 @@ func (s *Store) CreateOperator(ctx context.Context, p CreateOperatorParams) (Ope
 	if err != nil {
 		return OperatorRecord{}, fmt.Errorf("iam: create operator: %w", err)
 	}
-	return OperatorRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: p.PasswordHash,
-		Status:       row.Status,
-		Version:      row.Version,
-	}, nil
+	return mapOperator(row.ID, row.Username, row.Email, row.DisplayName, p.PasswordHash, row.Status, row.Version), nil
 }
 
 // CreateTenantParams 定义创建 Tenant 主记录所需字段。
@@ -364,7 +303,7 @@ func (s *Store) CreateTenant(ctx context.Context, p CreateTenantParams) (TenantR
 	}
 	status := p.Status
 	if status == "" {
-		status = "active"
+		status = auth.TenantStatusActive
 	}
 	row, err := sqlcgen.New(s.appPool).CreateTenant(ctx, sqlcgen.CreateTenantParams{
 		ID:        id,
@@ -408,7 +347,7 @@ func (s *Store) CreateIdentity(ctx context.Context, p CreateIdentityParams) (Ide
 	}
 	status := p.Status
 	if status == "" {
-		status = "active"
+		status = auth.MembershipStatusActive
 	}
 	row, err := sqlcgen.New(s.appPool).CreateIdentity(ctx, sqlcgen.CreateIdentityParams{
 		ID:           id,
@@ -425,14 +364,7 @@ func (s *Store) CreateIdentity(ctx context.Context, p CreateIdentityParams) (Ide
 	if err != nil {
 		return IdentityRecord{}, fmt.Errorf("iam: create identity: %w", err)
 	}
-	return IdentityRecord{
-		ID:           row.ID,
-		Username:     row.Username,
-		Email:        row.Email,
-		DisplayName:  row.DisplayName,
-		PasswordHash: p.PasswordHash,
-		Status:       row.Status,
-	}, nil
+	return mapIdentity(row.ID, row.Username, row.Email, row.DisplayName, p.PasswordHash, row.Status), nil
 }
 
 // CreateMembershipParams 定义在目标 Tenant 内创建 Membership 所需字段。
@@ -456,7 +388,7 @@ func (s *Store) CreateMembership(ctx context.Context, p CreateMembershipParams) 
 	}
 	status := p.Status
 	if status == "" {
-		status = "active"
+		status = auth.MembershipStatusActive
 	}
 
 	tenantCtx := authctx.WithActiveTenant(ctx, p.TenantID.String())
@@ -477,60 +409,50 @@ func (s *Store) CreateMembership(ctx context.Context, p CreateMembershipParams) 
 		if err != nil {
 			return MembershipSummary{}, fmt.Errorf("iam: create membership: %w", err)
 		}
-		return MembershipSummary{
-			MembershipID: row.ID,
-			TenantID:     row.TenantID,
-			IdentityID:   row.IdentityID,
-			DisplayName:  row.DisplayName,
-			Status:       row.Status,
-			Version:      row.Version,
-			IsOwner:      row.IsOwner,
-		}, nil
+		return mapMembership(row.ID, row.TenantID, row.IdentityID, row.DisplayName, row.Status, row.Version, row.IsOwner, "", "", ""), nil
 	})
 }
 
-// BumpMembershipVersion 在 TenantTx 内递增指定 Membership 的版本号，返回最新状态与版本号。
-func (s *Store) BumpMembershipVersion(ctx context.Context, tenantID, membershipID uuid.UUID) (status string, version int64, err error) {
-	audit, err := db.NewUpdateAudit(ctx)
-	if err != nil {
-		return "", 0, err
+func mapOperator(id uuid.UUID, username, email, displayName, passwordHash, status string, version int64) OperatorRecord {
+	return OperatorRecord{
+		ID:           id,
+		Username:     username,
+		Email:        email,
+		DisplayName:  displayName,
+		PasswordHash: passwordHash,
+		Status:       status,
+		Version:      version,
 	}
-	tenantCtx := authctx.WithActiveTenant(ctx, tenantID.String())
-	err = db.WithTenantTx(tenantCtx, s.appPool, func(c context.Context, tx pgx.Tx) error {
-		row, err := sqlcgen.New(tx).BumpMembershipVersion(c, sqlcgen.BumpMembershipVersionParams{
-			ID:        membershipID,
-			UpdatedAt: audit.UpdatedAt,
-			UpdatedBy: audit.UpdatedBy,
-		})
-		if err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return ErrNotFound
-			}
-			return fmt.Errorf("iam: bump membership version: %w", err)
-		}
-		status = row.Status
-		version = row.Version
-		return nil
-	})
-	return status, version, err
 }
 
-// BumpOperatorVersion 递增指定 Operator 的版本号，返回最新状态与版本号。
-func (s *Store) BumpOperatorVersion(ctx context.Context, operatorID uuid.UUID) (status string, version int64, err error) {
-	audit, err := db.NewUpdateAudit(ctx)
-	if err != nil {
-		return "", 0, err
+func mapIdentity(id uuid.UUID, username, email, displayName, passwordHash, status string) IdentityRecord {
+	return IdentityRecord{
+		ID:           id,
+		Username:     username,
+		Email:        email,
+		DisplayName:  displayName,
+		PasswordHash: passwordHash,
+		Status:       status,
 	}
-	row, err := sqlcgen.New(s.appPool).BumpOperatorVersion(ctx, sqlcgen.BumpOperatorVersionParams{
-		ID:        operatorID,
-		UpdatedAt: audit.UpdatedAt,
-		UpdatedBy: audit.UpdatedBy,
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return "", 0, ErrNotFound
-		}
-		return "", 0, fmt.Errorf("iam: bump operator version: %w", err)
+}
+
+func mapMembership(
+	id, tenantID, identityID uuid.UUID,
+	displayName, status string,
+	version int64,
+	isOwner bool,
+	tenantCode, tenantName, tenantStatus string,
+) MembershipSummary {
+	return MembershipSummary{
+		MembershipID: id,
+		TenantID:     tenantID,
+		IdentityID:   identityID,
+		DisplayName:  displayName,
+		Status:       status,
+		Version:      version,
+		IsOwner:      isOwner,
+		TenantCode:   tenantCode,
+		TenantName:   tenantName,
+		TenantStatus: tenantStatus,
 	}
-	return row.Status, row.Version, nil
 }

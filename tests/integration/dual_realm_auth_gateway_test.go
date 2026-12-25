@@ -378,7 +378,7 @@ log_level: "warn"
 		"client_id": tenantClientID, "redirect_uri": tenantRedirectURI, "tenant_id": tenantAID.String(),
 	}, ""), http.StatusOK)
 
-	// 同时验证标准 OAuth2 form 端点 /iam/oauth2/token。
+	// 同时验证标准 OAuth2 form 端点 /iam/oauth2/token（含 authorization_code、refresh_token 与标准 OAuth2 错误格式）。
 	codeStd := authorizeForCode(t, client, gwBaseURL+"/iam/oauth2/authorize", tenantClientID, tenantRedirectURI, challenge1, "st-std", tenantLogin.LoginToken)
 	stdTok := decodeJSONBody[map[string]any](t, postForm(t, client, gwBaseURL+"/iam/oauth2/token", url.Values{
 		"grant_type": {"authorization_code"}, "code": {codeStd}, "code_verifier": {verifier1},
@@ -386,6 +386,27 @@ log_level: "warn"
 	}), http.StatusOK)
 	if stdTok["access_token"] == "" || stdTok["refresh_token"] == "" {
 		t.Fatalf("standard /iam/oauth2/token incomplete: %+v", stdTok)
+	}
+	// 标准 /iam/oauth2/token grant_type=refresh_token 轮换与 client_id 绑定校验。
+	badClientRefresh := decodeJSONBody[map[string]string](t, postForm(t, client, gwBaseURL+"/iam/oauth2/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {fmt.Sprint(stdTok["refresh_token"])},
+		"client_id": {"wrong-client"},
+	}), http.StatusBadRequest)
+	if badClientRefresh["error"] != "invalid_client" {
+		t.Fatalf("expected invalid_client on client_id mismatch, got %+v", badClientRefresh)
+	}
+	stdRefreshed := decodeJSONBody[map[string]any](t, postForm(t, client, gwBaseURL+"/iam/oauth2/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {fmt.Sprint(stdTok["refresh_token"])},
+		"client_id": {tenantClientID},
+	}), http.StatusOK)
+	if stdRefreshed["refresh_token"] == "" || stdRefreshed["refresh_token"] == stdTok["refresh_token"] {
+		t.Fatalf("expected rotated refresh token from /iam/oauth2/token, got %+v", stdRefreshed)
+	}
+	unsupportedGrant := decodeJSONBody[map[string]string](t, postForm(t, client, gwBaseURL+"/iam/oauth2/token", url.Values{
+		"grant_type": {"password"},
+	}), http.StatusBadRequest)
+	if unsupportedGrant["error"] != "unsupported_grant_type" {
+		t.Fatalf("expected unsupported_grant_type, got %+v", unsupportedGrant)
 	}
 
 	// 6. Refresh Token 严格轮换 + 旧令牌重放立即撤销整条会话族（含网关侧 Access Token 即时失效）。
@@ -465,6 +486,25 @@ log_level: "warn"
 	assertProblem(t, postJSON(t, client, gwBaseURL+"/iam/v1/auth/refresh", map[string]string{
 		"refresh_token": platSess.RefreshToken,
 	}, ""), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+
+	// 验证 Platform Realm Refresh 严格轮换与旧令牌重放撤销整条平台会话族（含网关即时拦截）。
+	platSessReplayCode := authorizeForCode(t, client, gwBaseURL+"/platform/oauth2/authorize", platformClientID, platformRedirectURI, pChallenge, "st-p-replay", platLogin.LoginToken)
+	platSessReplay := decodeJSONBody[sessionBody](t, postJSON(t, client, gwBaseURL+"/platform/v1/auth/exchange", map[string]string{
+		"code": platSessReplayCode, "code_verifier": pVerifier,
+		"client_id": platformClientID, "redirect_uri": platformRedirectURI,
+	}, ""), http.StatusOK)
+	platRotated := decodeJSONBody[sessionBody](t, postJSON(t, client, gwBaseURL+"/platform/v1/auth/refresh", map[string]string{
+		"refresh_token": platSessReplay.RefreshToken,
+	}, ""), http.StatusOK)
+	// 重放已消费的旧平台 Refresh Token -> 立即撤销整条平台会话族！
+	assertProblem(t, postJSON(t, client, gwBaseURL+"/platform/v1/auth/refresh", map[string]string{
+		"refresh_token": platSessReplay.RefreshToken,
+	}, ""), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	assertProblem(t, postJSON(t, client, gwBaseURL+"/platform/v1/auth/refresh", map[string]string{
+		"refresh_token": platRotated.RefreshToken,
+	}, ""), http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	assertProblem(t, postJSON(t, client, gwBaseURL+"/platform/v1/auth/logout", nil, platRotated.AccessToken),
+		http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 
 	// 9. 双 Realm 登出立即失效（204 + X-Trace-Id），后续请求在网关侧立刻返回 401。
 	tLogout := postJSON(t, client, gwBaseURL+"/iam/v1/auth/logout", nil, switched.AccessToken)

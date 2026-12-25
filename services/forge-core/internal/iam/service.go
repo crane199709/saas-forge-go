@@ -86,7 +86,7 @@ type ServiceConfig struct {
 	Clock           func() time.Time // 可选时钟函数（测试时注入固定或可推进时钟）
 }
 
-// OIDCConfiguration 遵循 OpenID Connect Discovery 1.0 规范返回单个 Realm 的元数据文档。
+// OIDCConfiguration 遵循 OpenID Connect / OAuth 2.1 Discovery 元数据格式返回单个 Realm 的端点信息。
 type OIDCConfiguration struct {
 	Issuer                            string   `json:"issuer"`
 	AuthorizationEndpoint             string   `json:"authorization_endpoint"`
@@ -95,7 +95,6 @@ type OIDCConfiguration struct {
 	ResponseTypesSupported            []string `json:"response_types_supported"`
 	GrantTypesSupported               []string `json:"grant_types_supported"`
 	SubjectTypesSupported             []string `json:"subject_types_supported"`
-	IDTokenSigningAlgValuesSupported  []string `json:"id_token_signing_alg_values_supported"`
 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported"`
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported"`
 	ScopesSupported                   []string `json:"scopes_supported"`
@@ -136,6 +135,7 @@ type AuthorizeRequest struct {
 	RedirectURI         string
 	Scope               string
 	State               string
+	Nonce               string // 可选防重放随机数，透传至授权码与令牌声明
 	CodeChallenge       string
 	CodeChallengeMethod string
 	LoginToken          string
@@ -267,19 +267,22 @@ func NewService(store *Store, redisStore *RedisStore, hasher *PasswordHasher, cf
 	}, nil
 }
 
-// Store 返回底层 IAM 数据访问层（供测试初始化或后续工单跨包协作）。
-func (s *Service) Store() *Store {
-	return s.store
-}
-
-// Hasher 返回当前服务配置的 Argon2id 密码哈希器。
-func (s *Service) Hasher() *PasswordHasher {
-	return s.hasher
-}
-
 // LoginTicketTTL 返回第一因素登录票据有效期（供 HTTP 层设置 Cookie MaxAge）。
 func (s *Service) LoginTicketTTL() time.Duration {
 	return s.loginTicketTTL
+}
+
+// RealmIssuer 返回指定 Realm 的签发者 URL（供 HTTP 层推导 Cookie Secure 标记）。
+func (s *Service) RealmIssuer(realm authctx.Realm) string {
+	if signer, ok := s.signers[realm]; ok {
+		return signer.Issuer()
+	}
+	return ""
+}
+
+// VerifyActiveSession 核对已验签主体在 Redis 中的实时吊销与版本/状态，为 forge-core 提供直连纵深防御。
+func (s *Service) VerifyActiveSession(ctx context.Context, p authctx.Principal) error {
+	return s.redis.VerifyActiveSession(ctx, p)
 }
 
 // BuildVerifier 构造仅含公钥的双 Realm auth.Verifier，用于 forge-core 保护自身需认证接口。
@@ -302,14 +305,13 @@ func (s *Service) BuildVerifier() (*auth.Verifier, error) {
 	)
 }
 
-// OIDCDiscovery 返回指定 Realm 的标准 OIDC Discovery 元数据。
+// OIDCDiscovery 返回指定 Realm 的标准 OIDC / OAuth2.1 Discovery 元数据。
 func (s *Service) OIDCDiscovery(realm authctx.Realm) (OIDCConfiguration, error) {
 	signer, ok := s.signers[realm]
 	if !ok {
 		return OIDCConfiguration{}, rest.NewError(http.StatusNotFound, rest.CodeResourceNotFound, "unknown realm")
 	}
 	issuer := signer.Issuer()
-	scope := string(realm)
 	return OIDCConfiguration{
 		Issuer:                            issuer,
 		AuthorizationEndpoint:             issuer + "/oauth2/authorize",
@@ -318,10 +320,9 @@ func (s *Service) OIDCDiscovery(realm authctx.Realm) (OIDCConfiguration, error) 
 		ResponseTypesSupported:            []string{"code"},
 		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
 		SubjectTypesSupported:             []string{"public"},
-		IDTokenSigningAlgValuesSupported:  []string{"RS256"},
 		CodeChallengeMethodsSupported:     []string{"S256"},
 		TokenEndpointAuthMethodsSupported: []string{"none"},
-		ScopesSupported:                   []string{scope},
+		ScopesSupported:                   []string{string(realm)},
 	}, nil
 }
 
@@ -353,7 +354,7 @@ func (s *Service) LoginTenant(ctx context.Context, username, password string) (L
 	if !s.hasher.Verify(password, identity.PasswordHash) {
 		return LoginTenantResult{}, rest.NewError(http.StatusUnauthorized, CodeAuthInvalidCredentials, "invalid username or password")
 	}
-	if !strings.EqualFold(identity.Status, "active") {
+	if !auth.MembershipStatusAccessible(identity.Status) {
 		return LoginTenantResult{}, rest.NewError(http.StatusForbidden, CodeAuthAccountDisabled, "identity is disabled")
 	}
 
@@ -472,6 +473,7 @@ func (s *Service) Authorize(ctx context.Context, realm authctx.Realm, req Author
 		SubjectID:     ticket.SubjectID,
 		CodeChallenge: challenge,
 		Scope:         scope,
+		Nonce:         strings.TrimSpace(req.Nonce),
 	}
 	if realm == authctx.RealmTenant {
 		codeRec.MembershipID = strings.TrimSpace(req.MembershipID)
@@ -529,46 +531,38 @@ func (s *Service) ExchangeCode(ctx context.Context, realm authctx.Realm, req Exc
 		if err != nil {
 			return TokenSession{}, err
 		}
-		return s.issueTenantSession(ctx, subjectID, targetMembershipID, targetTenantID, rec.ClientID, rec.Scope)
+		return s.issueTenantSession(ctx, subjectID, targetMembershipID, targetTenantID, rec.ClientID, rec.Scope, rec.Nonce)
 	case authctx.RealmPlatform:
-		return s.issuePlatformSession(ctx, subjectID, rec.ClientID, rec.Scope)
+		return s.issuePlatformSession(ctx, subjectID, rec.ClientID, rec.Scope, rec.Nonce)
 	default:
 		return TokenSession{}, rest.NewError(http.StatusBadRequest, rest.CodeRequestBadRequest, "unsupported realm")
 	}
 }
 
 // Refresh 执行严格的 Refresh Token 一次性轮换：
-// 检测到已使用旧令牌重放时立即撤销整条会话族并同步吊销网关侧单会话键，返回 401。
-func (s *Service) Refresh(ctx context.Context, realm authctx.Realm, rawRefreshToken string) (TokenSession, error) {
+// 1. 先预检令牌：若检测到旧令牌重放立即撤销整条会话族并返回 401；
+// 2. 校验可选 client_id 绑定并核验数据库主体状态（DB 瞬时故障返回 503 且不提前烧毁旧令牌，账号/租户停用则撤销家族返回 401）；
+// 3. 原子执行 Redis Lua 轮换（捕获并发竞态重放）并签发最新版本号的短期 Access Token。
+func (s *Service) Refresh(ctx context.Context, realm authctx.Realm, rawRefreshToken, clientID string) (TokenSession, error) {
 	rawRefreshToken = strings.TrimSpace(rawRefreshToken)
 	if rawRefreshToken == "" {
 		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh_token is required")
 	}
 
-	newRefreshToken, err := generateOpaqueToken()
+	fam, err := s.redis.InspectRefreshToken(ctx, realm, rawRefreshToken, s.accessTokenTTL)
 	if err != nil {
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to generate refresh token").WithCause(err)
+		return TokenSession{}, mapRefreshStoreError(err)
 	}
 
-	fam, err := s.redis.RotateRefreshToken(ctx, realm, rawRefreshToken, newRefreshToken, s.refreshTokenTTL, s.accessTokenTTL)
-	if err != nil {
-		switch {
-		case errors.Is(err, ErrRefreshTokenReplayed):
-			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token replay detected; session family revoked")
-		case errors.Is(err, ErrRefreshTokenRevoked):
-			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token session family revoked")
-		case errors.Is(err, ErrRefreshTokenInvalid):
-			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token is invalid or expired")
-		default:
-			return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to rotate refresh token").WithCause(err)
-		}
+	if reqClient := strings.TrimSpace(clientID); reqClient != "" && fam.ClientID != "" && reqClient != fam.ClientID {
+		return TokenSession{}, rest.NewError(http.StatusBadRequest, CodeAuthInvalidClient, "refresh_token client_id mismatch")
 	}
 
 	switch realm {
 	case authctx.RealmTenant:
-		return s.mintRefreshedTenantSession(ctx, fam, newRefreshToken)
+		return s.refreshTenantSession(ctx, fam, rawRefreshToken)
 	case authctx.RealmPlatform:
-		return s.mintRefreshedPlatformSession(ctx, fam, newRefreshToken)
+		return s.refreshPlatformSession(ctx, fam, rawRefreshToken)
 	default:
 		return TokenSession{}, rest.NewError(http.StatusBadRequest, rest.CodeRequestBadRequest, "unsupported realm")
 	}
@@ -583,6 +577,17 @@ func (s *Service) ListMyMemberships(ctx context.Context, p authctx.Principal) ([
 	if err != nil {
 		return nil, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "invalid identity id in token").WithCause(err)
 	}
+	identity, err := s.store.GetIdentityByID(ctx, identityID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "identity not found")
+		}
+		return nil, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to verify identity").WithCause(err)
+	}
+	if !auth.MembershipStatusAccessible(identity.Status) {
+		return nil, rest.NewError(http.StatusForbidden, CodeAuthAccountDisabled, "identity is disabled")
+	}
+
 	memberships, err := s.store.ListAccessibleMemberships(ctx, identityID)
 	if err != nil {
 		return nil, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to list memberships").WithCause(err)
@@ -607,14 +612,26 @@ func (s *Service) SwitchTenant(ctx context.Context, p authctx.Principal, req Swi
 		return TokenSession{}, rest.NewError(http.StatusUnprocessableEntity, CodeAuthTenantSelectionRequired, "target tenant_id or membership_id is required")
 	}
 
-	session, err := s.issueTenantSession(ctx, identityID, targetMembershipID, targetTenantID, "", string(authctx.RealmTenant))
+	clientID := ""
+	scope := string(authctx.RealmTenant)
+	if p.SessionID != "" {
+		if oldFam, ok, err := s.redis.GetRefreshFamily(ctx, authctx.RealmTenant, p.SessionID); err == nil && ok {
+			clientID = oldFam.ClientID
+			if oldFam.Scope != "" {
+				scope = oldFam.Scope
+			}
+		}
+	}
+
+	session, err := s.issueTenantSession(ctx, identityID, targetMembershipID, targetTenantID, clientID, scope, "")
 	if err != nil {
 		return TokenSession{}, err
 	}
 
-	// 新 Active Tenant 令牌签发成功后再撤销旧会话，确保切换失败时不会误杀当前有效会话。
+	// 新 Active Tenant 令牌签发成功后再撤销旧会话；若旧会话撤销失败，立即回滚新会话避免残留孤儿会话。
 	if p.SessionID != "" {
 		if revokeErr := s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, p.SessionID, s.accessTokenTTL); revokeErr != nil {
+			_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, session.SessionID, s.accessTokenTTL)
 			return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to revoke previous tenant session").WithCause(revokeErr)
 		}
 	}
@@ -637,34 +654,19 @@ func (s *Service) Logout(ctx context.Context, realm authctx.Realm, p authctx.Pri
 	return nil
 }
 
-// SyncMembershipState 显式刷新指定 Tenant 与 Membership 的状态和版本号至 Redis（供管理面或后续工单调用）。
-func (s *Service) SyncMembershipState(ctx context.Context, tenantID, tenantStatus, membershipID, membershipStatus string, membershipVersion int64) error {
-	return s.redis.SyncTenantMembershipState(ctx, tenantID, tenantStatus, membershipID, membershipStatus, membershipVersion)
-}
-
-// SyncTenantStatus 显式刷新指定 Tenant 的状态至 Redis。
-func (s *Service) SyncTenantStatus(ctx context.Context, tenantID, tenantStatus string) error {
-	return s.redis.SyncTenantStatus(ctx, tenantID, tenantStatus)
-}
-
-// SyncOperatorState 显式刷新指定 Platform Operator 的状态与版本号至 Redis。
-func (s *Service) SyncOperatorState(ctx context.Context, operatorID, operatorStatus string, operatorVersion int64) error {
-	return s.redis.SyncOperatorState(ctx, operatorID, operatorStatus, operatorVersion)
-}
-
 func (s *Service) issueTenantSession(
 	ctx context.Context,
 	identityID uuid.UUID,
-	targetMembershipID, targetTenantID, clientID, scope string,
+	targetMembershipID, targetTenantID, clientID, scope, nonce string,
 ) (TokenSession, error) {
 	identity, err := s.store.GetIdentityByID(ctx, identityID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "identity not found")
 		}
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to load identity").WithCause(err)
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to load identity").WithCause(err)
 	}
-	if !strings.EqualFold(identity.Status, "active") {
+	if !auth.MembershipStatusAccessible(identity.Status) {
 		return TokenSession{}, rest.NewError(http.StatusForbidden, CodeAuthAccountDisabled, "identity is disabled")
 	}
 
@@ -682,18 +684,6 @@ func (s *Service) issueTenantSession(
 		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to generate refresh token").WithCause(err)
 	}
 
-	// 先同步租户状态、成员状态与 Membership version 到 Redis，再持久化 Refresh 会话族并签发 Access Token。
-	if err := s.redis.SyncTenantMembershipState(
-		ctx,
-		membership.TenantID.String(),
-		membership.TenantStatus,
-		membership.MembershipID.String(),
-		membership.Status,
-		membership.Version,
-	); err != nil {
-		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to sync tenant auth state").WithCause(err)
-	}
-
 	fam := RefreshFamily{
 		SessionID:    sessionID.String(),
 		Realm:        authctx.RealmTenant,
@@ -708,15 +698,87 @@ func (s *Service) issueTenantSession(
 		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to store refresh session").WithCause(err)
 	}
 
+	return s.finalizeTenantSession(ctx, identity, membership, fam, refreshToken, nonce)
+}
+
+func (s *Service) refreshTenantSession(ctx context.Context, fam RefreshFamily, oldRefreshToken string) (TokenSession, error) {
+	identityID, err := uuid.Parse(fam.IdentityID)
+	if err != nil {
+		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "corrupt refresh family identity").WithCause(err)
+	}
+	membershipID, err := uuid.Parse(fam.MembershipID)
+	if err != nil {
+		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "corrupt refresh family membership").WithCause(err)
+	}
+
+	identity, err := s.store.GetIdentityByID(ctx, identityID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "identity is no longer active")
+		}
+		// 数据库瞬时故障返回 503 且不销毁旧 Refresh Token，避免瞬时抖动误杀正常会话。
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "database unavailable while verifying identity").WithCause(err)
+	}
+	if !auth.MembershipStatusAccessible(identity.Status) {
+		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "identity is no longer active")
+	}
+
+	membership, err := s.store.GetMembershipForIdentityByID(ctx, identityID, membershipID)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "membership or tenant is no longer active")
+		}
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "database unavailable while verifying membership").WithCause(err)
+	}
+	if !auth.MembershipStatusAccessible(membership.Status) || !auth.TenantStatusAccessible(membership.TenantStatus) {
+		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
+		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "membership or tenant is no longer active")
+	}
+
+	newRefreshToken, err := generateOpaqueToken()
+	if err != nil {
+		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to generate refresh token").WithCause(err)
+	}
+	rotatedFam, err := s.redis.RotateRefreshToken(ctx, authctx.RealmTenant, oldRefreshToken, newRefreshToken, s.refreshTokenTTL, s.accessTokenTTL)
+	if err != nil {
+		return TokenSession{}, mapRefreshStoreError(err)
+	}
+
+	return s.finalizeTenantSession(ctx, identity, membership, rotatedFam, newRefreshToken, "")
+}
+
+func (s *Service) finalizeTenantSession(
+	ctx context.Context,
+	identity IdentityRecord,
+	membership MembershipSummary,
+	fam RefreshFamily,
+	refreshToken, nonce string,
+) (TokenSession, error) {
+	if err := s.redis.SyncTenantMembershipState(ctx, TenantAuthStateSnapshot{
+		TenantID:          membership.TenantID.String(),
+		TenantStatus:      membership.TenantStatus,
+		MembershipID:      membership.MembershipID.String(),
+		MembershipStatus:  membership.Status,
+		MembershipVersion: membership.Version,
+	}); err != nil {
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to sync tenant auth state").WithCause(err)
+	}
+
 	accessToken, err := s.signers[authctx.RealmTenant].SignAccessToken(AccessTokenClaims{
 		Subject:           identity.ID.String(),
-		SessionID:         sessionID.String(),
+		SessionID:         fam.SessionID,
 		IdentityID:        identity.ID.String(),
 		MembershipID:      membership.MembershipID.String(),
 		MembershipVersion: membership.Version,
 		ActiveTenantID:    membership.TenantID.String(),
-		Scope:             scope,
-		ClientID:          clientID,
+		Scope:             fam.Scope,
+		ClientID:          fam.ClientID,
+		Nonce:             nonce,
 	}, s.clock(), s.accessTokenTTL)
 	if err != nil {
 		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to sign tenant access token").WithCause(err)
@@ -731,9 +793,9 @@ func (s *Service) issueTenantSession(
 		RefreshToken:      refreshToken,
 		TokenType:         "Bearer",
 		ExpiresIn:         maxSeconds(s.accessTokenTTL),
-		Scope:             scope,
+		Scope:             fam.Scope,
 		Realm:             string(authctx.RealmTenant),
-		SessionID:         sessionID.String(),
+		SessionID:         fam.SessionID,
 		IdentityID:        identity.ID.String(),
 		MembershipID:      membership.MembershipID.String(),
 		MembershipVersion: membership.Version,
@@ -744,13 +806,13 @@ func (s *Service) issueTenantSession(
 	}, nil
 }
 
-func (s *Service) issuePlatformSession(ctx context.Context, operatorID uuid.UUID, clientID, scope string) (TokenSession, error) {
+func (s *Service) issuePlatformSession(ctx context.Context, operatorID uuid.UUID, clientID, scope, nonce string) (TokenSession, error) {
 	op, err := s.store.GetOperatorByID(ctx, operatorID)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator not found")
 		}
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to load operator").WithCause(err)
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to load operator").WithCause(err)
 	}
 	if !auth.OperatorStatusAccessible(op.Status) {
 		return TokenSession{}, rest.NewError(http.StatusForbidden, CodeAuthAccountDisabled, "operator is disabled")
@@ -765,10 +827,6 @@ func (s *Service) issuePlatformSession(ctx context.Context, operatorID uuid.UUID
 		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to generate refresh token").WithCause(err)
 	}
 
-	if err := s.redis.SyncOperatorState(ctx, op.ID.String(), op.Status, op.Version); err != nil {
-		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to sync operator auth state").WithCause(err)
-	}
-
 	fam := RefreshFamily{
 		SessionID:  sessionID.String(),
 		Realm:      authctx.RealmPlatform,
@@ -781,104 +839,10 @@ func (s *Service) issuePlatformSession(ctx context.Context, operatorID uuid.UUID
 		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to store refresh session").WithCause(err)
 	}
 
-	accessToken, err := s.signers[authctx.RealmPlatform].SignAccessToken(AccessTokenClaims{
-		Subject:         op.ID.String(),
-		SessionID:       sessionID.String(),
-		OperatorID:      op.ID.String(),
-		OperatorVersion: op.Version,
-		Scope:           scope,
-		ClientID:        clientID,
-	}, s.clock(), s.accessTokenTTL)
-	if err != nil {
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to sign platform access token").WithCause(err)
-	}
-
-	return TokenSession{
-		AccessToken:     accessToken,
-		RefreshToken:    refreshToken,
-		TokenType:       "Bearer",
-		ExpiresIn:       maxSeconds(s.accessTokenTTL),
-		Scope:           scope,
-		Realm:           string(authctx.RealmPlatform),
-		SessionID:       sessionID.String(),
-		OperatorID:      op.ID.String(),
-		OperatorVersion: op.Version,
-		DisplayName:     op.DisplayName,
-	}, nil
+	return s.finalizePlatformSession(ctx, op, fam, refreshToken, nonce)
 }
 
-func (s *Service) mintRefreshedTenantSession(ctx context.Context, fam RefreshFamily, newRefreshToken string) (TokenSession, error) {
-	identityID, err := uuid.Parse(fam.IdentityID)
-	if err != nil {
-		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
-		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "corrupt refresh family identity").WithCause(err)
-	}
-	membershipID, err := uuid.Parse(fam.MembershipID)
-	if err != nil {
-		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
-		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "corrupt refresh family membership").WithCause(err)
-	}
-
-	identity, err := s.store.GetIdentityByID(ctx, identityID)
-	if err != nil || !strings.EqualFold(identity.Status, "active") {
-		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
-		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "identity is no longer active")
-	}
-
-	membership, err := s.store.GetMembershipForIdentityByID(ctx, identityID, membershipID)
-	if err != nil || !auth.MembershipStatusAccessible(membership.Status) || !auth.TenantStatusAccessible(membership.TenantStatus) {
-		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmTenant, fam.SessionID, s.accessTokenTTL)
-		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "membership or tenant is no longer active")
-	}
-
-	if err := s.redis.SyncTenantMembershipState(
-		ctx,
-		membership.TenantID.String(),
-		membership.TenantStatus,
-		membership.MembershipID.String(),
-		membership.Status,
-		membership.Version,
-	); err != nil {
-		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to sync tenant auth state").WithCause(err)
-	}
-
-	accessToken, err := s.signers[authctx.RealmTenant].SignAccessToken(AccessTokenClaims{
-		Subject:           identity.ID.String(),
-		SessionID:         fam.SessionID,
-		IdentityID:        identity.ID.String(),
-		MembershipID:      membership.MembershipID.String(),
-		MembershipVersion: membership.Version,
-		ActiveTenantID:    membership.TenantID.String(),
-		Scope:             fam.Scope,
-		ClientID:          fam.ClientID,
-	}, s.clock(), s.accessTokenTTL)
-	if err != nil {
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to sign refreshed tenant access token").WithCause(err)
-	}
-
-	displayName := membership.DisplayName
-	if displayName == "" {
-		displayName = identity.DisplayName
-	}
-	return TokenSession{
-		AccessToken:       accessToken,
-		RefreshToken:      newRefreshToken,
-		TokenType:         "Bearer",
-		ExpiresIn:         maxSeconds(s.accessTokenTTL),
-		Scope:             fam.Scope,
-		Realm:             string(authctx.RealmTenant),
-		SessionID:         fam.SessionID,
-		IdentityID:        identity.ID.String(),
-		MembershipID:      membership.MembershipID.String(),
-		MembershipVersion: membership.Version,
-		TenantID:          membership.TenantID.String(),
-		TenantCode:        membership.TenantCode,
-		TenantName:        membership.TenantName,
-		DisplayName:       displayName,
-	}, nil
-}
-
-func (s *Service) mintRefreshedPlatformSession(ctx context.Context, fam RefreshFamily, newRefreshToken string) (TokenSession, error) {
+func (s *Service) refreshPlatformSession(ctx context.Context, fam RefreshFamily, oldRefreshToken string) (TokenSession, error) {
 	operatorID, err := uuid.Parse(fam.OperatorID)
 	if err != nil {
 		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmPlatform, fam.SessionID, s.accessTokenTTL)
@@ -886,11 +850,36 @@ func (s *Service) mintRefreshedPlatformSession(ctx context.Context, fam RefreshF
 	}
 
 	op, err := s.store.GetOperatorByID(ctx, operatorID)
-	if err != nil || !auth.OperatorStatusAccessible(op.Status) {
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmPlatform, fam.SessionID, s.accessTokenTTL)
+			return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator is no longer active")
+		}
+		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "database unavailable while verifying operator").WithCause(err)
+	}
+	if !auth.OperatorStatusAccessible(op.Status) {
 		_ = s.redis.RevokeSessionFamily(ctx, authctx.RealmPlatform, fam.SessionID, s.accessTokenTTL)
 		return TokenSession{}, rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator is no longer active")
 	}
 
+	newRefreshToken, err := generateOpaqueToken()
+	if err != nil {
+		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to generate refresh token").WithCause(err)
+	}
+	rotatedFam, err := s.redis.RotateRefreshToken(ctx, authctx.RealmPlatform, oldRefreshToken, newRefreshToken, s.refreshTokenTTL, s.accessTokenTTL)
+	if err != nil {
+		return TokenSession{}, mapRefreshStoreError(err)
+	}
+
+	return s.finalizePlatformSession(ctx, op, rotatedFam, newRefreshToken, "")
+}
+
+func (s *Service) finalizePlatformSession(
+	ctx context.Context,
+	op OperatorRecord,
+	fam RefreshFamily,
+	refreshToken, nonce string,
+) (TokenSession, error) {
 	if err := s.redis.SyncOperatorState(ctx, op.ID.String(), op.Status, op.Version); err != nil {
 		return TokenSession{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to sync operator auth state").WithCause(err)
 	}
@@ -902,14 +891,15 @@ func (s *Service) mintRefreshedPlatformSession(ctx context.Context, fam RefreshF
 		OperatorVersion: op.Version,
 		Scope:           fam.Scope,
 		ClientID:        fam.ClientID,
+		Nonce:           nonce,
 	}, s.clock(), s.accessTokenTTL)
 	if err != nil {
-		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to sign refreshed platform access token").WithCause(err)
+		return TokenSession{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to sign platform access token").WithCause(err)
 	}
 
 	return TokenSession{
 		AccessToken:     accessToken,
-		RefreshToken:    newRefreshToken,
+		RefreshToken:    refreshToken,
 		TokenType:       "Bearer",
 		ExpiresIn:       maxSeconds(s.accessTokenTTL),
 		Scope:           fam.Scope,
@@ -919,6 +909,19 @@ func (s *Service) mintRefreshedPlatformSession(ctx context.Context, fam RefreshF
 		OperatorVersion: op.Version,
 		DisplayName:     op.DisplayName,
 	}, nil
+}
+
+func mapRefreshStoreError(err error) error {
+	switch {
+	case errors.Is(err, ErrRefreshTokenReplayed):
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token replay detected; session family revoked")
+	case errors.Is(err, ErrRefreshTokenRevoked):
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token session family revoked")
+	case errors.Is(err, ErrRefreshTokenInvalid):
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "refresh token is invalid or expired")
+	default:
+		return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to process refresh token").WithCause(err)
+	}
 }
 
 func (s *Service) resolveAccessibleMembership(ctx context.Context, identityID uuid.UUID, membershipIDRaw, tenantIDRaw string) (MembershipSummary, error) {
@@ -941,7 +944,7 @@ func (s *Service) resolveAccessibleMembership(ctx context.Context, identityID uu
 			if errors.Is(err, ErrNotFound) {
 				return MembershipSummary{}, rest.NewError(http.StatusForbidden, CodeAuthTenantAccessDenied, "target membership does not belong to current identity")
 			}
-			return MembershipSummary{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to resolve target membership").WithCause(err)
+			return MembershipSummary{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to resolve target membership").WithCause(err)
 		}
 		if tenantIDRaw != "" && membership.TenantID.String() != tenantIDRaw {
 			return MembershipSummary{}, rest.NewError(http.StatusForbidden, CodeAuthTenantAccessDenied, "target tenant_id does not match membership")
@@ -956,12 +959,12 @@ func (s *Service) resolveAccessibleMembership(ctx context.Context, identityID uu
 			if errors.Is(err, ErrNotFound) {
 				return MembershipSummary{}, rest.NewError(http.StatusForbidden, CodeAuthTenantAccessDenied, "current identity is not a member of target tenant")
 			}
-			return MembershipSummary{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to resolve target tenant membership").WithCause(err)
+			return MembershipSummary{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to resolve target tenant membership").WithCause(err)
 		}
 	default:
 		list, listErr := s.store.ListAccessibleMemberships(ctx, identityID)
 		if listErr != nil {
-			return MembershipSummary{}, rest.NewError(http.StatusInternalServerError, rest.CodeSystemInternal, "failed to list accessible memberships").WithCause(listErr)
+			return MembershipSummary{}, rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "failed to list accessible memberships").WithCause(listErr)
 		}
 		switch len(list) {
 		case 0:

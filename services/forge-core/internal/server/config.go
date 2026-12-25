@@ -55,21 +55,31 @@ type RedisConfig struct {
 
 // AuthConfig 配置双 Realm OAuth2.1 + PKCE 签名参数、客户端白名单与令牌有效期。
 type AuthConfig struct {
-	AccessTokenTTL  time.Duration     `yaml:"access_token_ttl" env:"FORGE_AUTH_ACCESS_TOKEN_TTL" default:"15m"`
-	RefreshTokenTTL time.Duration     `yaml:"refresh_token_ttl" env:"FORGE_AUTH_REFRESH_TOKEN_TTL" default:"168h"`
-	AuthCodeTTL     time.Duration     `yaml:"auth_code_ttl" env:"FORGE_AUTH_CODE_TTL" default:"60s"`
-	LoginTicketTTL  time.Duration     `yaml:"login_ticket_ttl" env:"FORGE_AUTH_LOGIN_TICKET_TTL" default:"5m"`
-	Tenant          RealmIssuerConfig `yaml:"tenant"`
-	Platform        RealmIssuerConfig `yaml:"platform"`
+	AccessTokenTTL  time.Duration        `yaml:"access_token_ttl" env:"FORGE_AUTH_ACCESS_TOKEN_TTL" default:"15m"`
+	RefreshTokenTTL time.Duration        `yaml:"refresh_token_ttl" env:"FORGE_AUTH_REFRESH_TOKEN_TTL" default:"168h"`
+	AuthCodeTTL     time.Duration        `yaml:"auth_code_ttl" env:"FORGE_AUTH_CODE_TTL" default:"60s"`
+	LoginTicketTTL  time.Duration        `yaml:"login_ticket_ttl" env:"FORGE_AUTH_LOGIN_TICKET_TTL" default:"5m"`
+	Tenant          TenantIssuerConfig   `yaml:"tenant"`
+	Platform        PlatformIssuerConfig `yaml:"platform"`
 }
 
-// RealmIssuerConfig 描述单个 Realm 独立的签发者、RS256 私钥来源与注册 OAuth2 客户端。
-type RealmIssuerConfig struct {
-	Issuer         string              `yaml:"issuer" required:"true"`
-	KeyID          string              `yaml:"key_id" required:"true"`
-	PrivateKeyPEM  sdkcfg.Secret       `yaml:"private_key_pem"`
-	PrivateKeyFile string              `yaml:"private_key_file"`
-	Audience       string              `yaml:"audience"`
+// TenantIssuerConfig 描述 Tenant Realm 独立的签发者、RS256 私钥来源与注册 OAuth2 客户端（支持环境变量注入）。
+type TenantIssuerConfig struct {
+	Issuer         string              `yaml:"issuer" env:"FORGE_AUTH_TENANT_ISSUER" required:"true"`
+	KeyID          string              `yaml:"key_id" env:"FORGE_AUTH_TENANT_KEY_ID" required:"true"`
+	PrivateKeyPEM  sdkcfg.Secret       `yaml:"private_key_pem" env:"FORGE_AUTH_TENANT_PRIVATE_KEY_PEM"`
+	PrivateKeyFile string              `yaml:"private_key_file" env:"FORGE_AUTH_TENANT_PRIVATE_KEY_FILE"`
+	Audience       string              `yaml:"audience" env:"FORGE_AUTH_TENANT_AUDIENCE"`
+	Clients        []OAuthClientConfig `yaml:"clients"`
+}
+
+// PlatformIssuerConfig 描述 Platform Realm 独立的签发者、RS256 私钥来源与注册 OAuth2 客户端（支持环境变量注入）。
+type PlatformIssuerConfig struct {
+	Issuer         string              `yaml:"issuer" env:"FORGE_AUTH_PLATFORM_ISSUER" required:"true"`
+	KeyID          string              `yaml:"key_id" env:"FORGE_AUTH_PLATFORM_KEY_ID" required:"true"`
+	PrivateKeyPEM  sdkcfg.Secret       `yaml:"private_key_pem" env:"FORGE_AUTH_PLATFORM_PRIVATE_KEY_PEM"`
+	PrivateKeyFile string              `yaml:"private_key_file" env:"FORGE_AUTH_PLATFORM_PRIVATE_KEY_FILE"`
+	Audience       string              `yaml:"audience" env:"FORGE_AUTH_PLATFORM_AUDIENCE"`
 	Clients        []OAuthClientConfig `yaml:"clients"`
 }
 
@@ -110,10 +120,10 @@ func (c Config) Validate() error {
 		errs = append(errs, errors.New("auth.login_ticket_ttl must be positive"))
 	}
 
-	if err := validateRealmIssuerConfig("auth.tenant", c.Auth.Tenant); err != nil {
+	if err := validateIssuerFields("auth.tenant", c.Auth.Tenant.Issuer, c.Auth.Tenant.PrivateKeyPEM, c.Auth.Tenant.PrivateKeyFile, c.Auth.Tenant.Clients); err != nil {
 		errs = append(errs, err)
 	}
-	if err := validateRealmIssuerConfig("auth.platform", c.Auth.Platform); err != nil {
+	if err := validateIssuerFields("auth.platform", c.Auth.Platform.Issuer, c.Auth.Platform.PrivateKeyPEM, c.Auth.Platform.PrivateKeyFile, c.Auth.Platform.Clients); err != nil {
 		errs = append(errs, err)
 	}
 	if strings.TrimRight(strings.TrimSpace(c.Auth.Tenant.Issuer), "/") ==
@@ -123,34 +133,43 @@ func (c Config) Validate() error {
 	return errors.Join(errs...)
 }
 
-func validateRealmIssuerConfig(prefix string, rc RealmIssuerConfig) error {
+func validateIssuerFields(prefix, issuer string, keyPEM sdkcfg.Secret, keyFile string, clients []OAuthClientConfig) error {
 	var errs []error
-	u, err := url.Parse(strings.TrimSpace(rc.Issuer))
+	u, err := url.Parse(strings.TrimSpace(issuer))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		errs = append(errs, fmt.Errorf("%s.issuer must be a valid http/https URL", prefix))
 	}
-	if strings.TrimSpace(rc.PrivateKeyPEM.Value()) == "" && strings.TrimSpace(rc.PrivateKeyFile) == "" {
+	if strings.TrimSpace(keyPEM.Value()) == "" && strings.TrimSpace(keyFile) == "" {
 		errs = append(errs, fmt.Errorf("%s requires either private_key_pem or private_key_file", prefix))
 	}
-	if len(rc.Clients) == 0 {
+	if len(clients) == 0 {
 		errs = append(errs, fmt.Errorf("%s.clients must declare at least one oauth2 client", prefix))
 	}
 	return errors.Join(errs...)
 }
 
-// BuildRealmSigner 按配置加载 PEM 私钥并构造对应 Realm 的签名器。
-func (rc RealmIssuerConfig) BuildRealmSigner(realm authctx.Realm) (*iam.RealmSigner, error) {
+// BuildRealmSigner 按 TenantIssuerConfig 加载私钥并构造 Tenant Realm 签名器。
+func (rc TenantIssuerConfig) BuildRealmSigner(realm authctx.Realm) (*iam.RealmSigner, error) {
+	return buildRealmSigner(realm, rc.Issuer, rc.KeyID, rc.Audience, rc.PrivateKeyPEM, rc.PrivateKeyFile)
+}
+
+// BuildRealmSigner 按 PlatformIssuerConfig 加载私钥并构造 Platform Realm 签名器。
+func (rc PlatformIssuerConfig) BuildRealmSigner(realm authctx.Realm) (*iam.RealmSigner, error) {
+	return buildRealmSigner(realm, rc.Issuer, rc.KeyID, rc.Audience, rc.PrivateKeyPEM, rc.PrivateKeyFile)
+}
+
+func buildRealmSigner(realm authctx.Realm, issuer, keyID, audience string, keyPEM sdkcfg.Secret, keyFile string) (*iam.RealmSigner, error) {
 	var pemBytes []byte
-	if raw := strings.TrimSpace(rc.PrivateKeyPEM.Value()); raw != "" {
+	if raw := strings.TrimSpace(keyPEM.Value()); raw != "" {
 		pemBytes = []byte(raw)
 	} else {
 		var err error
-		pemBytes, err = os.ReadFile(strings.TrimSpace(rc.PrivateKeyFile))
+		pemBytes, err = os.ReadFile(strings.TrimSpace(keyFile))
 		if err != nil {
 			return nil, fmt.Errorf("server: read %s private key file: %w", realm, err)
 		}
 	}
-	return iam.NewRealmSignerFromPEM(realm, rc.Issuer, rc.KeyID, rc.Audience, pemBytes)
+	return iam.NewRealmSignerFromPEM(realm, issuer, keyID, audience, pemBytes)
 }
 
 func toIAMClients(list []OAuthClientConfig) []iam.OAuthClient {

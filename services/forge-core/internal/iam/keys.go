@@ -33,6 +33,7 @@ type AccessTokenClaims struct {
 	OperatorVersion   int64  // 仅 Platform Realm 填充
 	Scope             string // 可选 OAuth2 scope 声明
 	ClientID          string // 签发目标 OAuth2 client_id
+	Nonce             string // 可选 OIDC nonce 声明（授权请求传入时透传以防重放）
 }
 
 // RealmSigner 封装单个 Realm（Platform Realm 或 Tenant Realm）独立的 RS256 签名密钥、Issuer 与公钥 JWKS。
@@ -119,7 +120,7 @@ func newRealmSigner(realm authctx.Realm, issuer, kid, audience string, rawKey *r
 	}, nil
 }
 
-// Realm 返回当前签名器所属的认证域。
+// Realm 返回当前签名器所属的域（Realm）。
 func (s *RealmSigner) Realm() authctx.Realm {
 	return s.realm
 }
@@ -181,6 +182,9 @@ func (s *RealmSigner) SignAccessToken(c AccessTokenClaims, now time.Time, ttl ti
 	}
 	if strings.TrimSpace(c.ClientID) != "" {
 		builder = builder.Claim("client_id", strings.TrimSpace(c.ClientID))
+	}
+	if strings.TrimSpace(c.Nonce) != "" {
+		builder = builder.Claim("nonce", strings.TrimSpace(c.Nonce))
 	}
 
 	switch s.realm {

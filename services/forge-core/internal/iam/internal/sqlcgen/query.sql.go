@@ -12,72 +12,6 @@ import (
 	"github.com/google/uuid"
 )
 
-const bumpMembershipVersion = `-- name: BumpMembershipVersion :one
-UPDATE memberships
-SET version = version + 1,
-    updated_at = $2,
-    updated_by = $3
-WHERE id = $1
-  AND NOT deleted
-RETURNING id, tenant_id, status, version
-`
-
-type BumpMembershipVersionParams struct {
-	ID        uuid.UUID
-	UpdatedAt time.Time
-	UpdatedBy string
-}
-
-type BumpMembershipVersionRow struct {
-	ID       uuid.UUID
-	TenantID uuid.UUID
-	Status   string
-	Version  int64
-}
-
-// 在 TenantTx 租户事务内递增指定 Membership 的版本号以触发网关即时失效。
-func (q *Queries) BumpMembershipVersion(ctx context.Context, arg BumpMembershipVersionParams) (BumpMembershipVersionRow, error) {
-	row := q.db.QueryRow(ctx, bumpMembershipVersion, arg.ID, arg.UpdatedAt, arg.UpdatedBy)
-	var i BumpMembershipVersionRow
-	err := row.Scan(
-		&i.ID,
-		&i.TenantID,
-		&i.Status,
-		&i.Version,
-	)
-	return i, err
-}
-
-const bumpOperatorVersion = `-- name: BumpOperatorVersion :one
-UPDATE platform_operators
-SET version = version + 1,
-    updated_at = $2,
-    updated_by = $3
-WHERE id = $1
-  AND NOT deleted
-RETURNING id, status, version
-`
-
-type BumpOperatorVersionParams struct {
-	ID        uuid.UUID
-	UpdatedAt time.Time
-	UpdatedBy string
-}
-
-type BumpOperatorVersionRow struct {
-	ID      uuid.UUID
-	Status  string
-	Version int64
-}
-
-// 递增指定 Operator 的版本号，用于权限或状态变更后触发网关即时失效。
-func (q *Queries) BumpOperatorVersion(ctx context.Context, arg BumpOperatorVersionParams) (BumpOperatorVersionRow, error) {
-	row := q.db.QueryRow(ctx, bumpOperatorVersion, arg.ID, arg.UpdatedAt, arg.UpdatedBy)
-	var i BumpOperatorVersionRow
-	err := row.Scan(&i.ID, &i.Status, &i.Version)
-	return i, err
-}
-
 const createIdentity = `-- name: CreateIdentity :one
 INSERT INTO identities (
     id, username, email, display_name, password_hash, status,
@@ -550,33 +484,6 @@ func (q *Queries) GetOperatorByLogin(ctx context.Context, lower string) (GetOper
 		&i.PasswordHash,
 		&i.Status,
 		&i.Version,
-	)
-	return i, err
-}
-
-const getTenantByID = `-- name: GetTenantByID :one
-SELECT id, code, name, status
-FROM tenants
-WHERE id = $1
-  AND NOT deleted
-`
-
-type GetTenantByIDRow struct {
-	ID     uuid.UUID
-	Code   string
-	Name   string
-	Status string
-}
-
-// 按主键查询未删除的 Tenant。
-func (q *Queries) GetTenantByID(ctx context.Context, id uuid.UUID) (GetTenantByIDRow, error) {
-	row := q.db.QueryRow(ctx, getTenantByID, id)
-	var i GetTenantByIDRow
-	err := row.Scan(
-		&i.ID,
-		&i.Code,
-		&i.Name,
-		&i.Status,
 	)
 	return i, err
 }

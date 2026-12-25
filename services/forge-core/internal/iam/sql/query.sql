@@ -24,16 +24,6 @@ INSERT INTO platform_operators (
 )
 RETURNING id, username, email, display_name, status, version;
 
--- name: BumpOperatorVersion :one
--- 递增指定 Operator 的版本号，用于权限或状态变更后触发网关即时失效。
-UPDATE platform_operators
-SET version = version + 1,
-    updated_at = $2,
-    updated_by = $3
-WHERE id = $1
-  AND NOT deleted
-RETURNING id, status, version;
-
 -- name: GetIdentityByLogin :one
 -- 按登录名或邮箱（忽略大小写）查询未删除的 Tenant Realm 全局 Identity，用于租户端第一因素认证。
 SELECT id, username, email, display_name, password_hash, status
@@ -70,13 +60,6 @@ INSERT INTO tenants (
     $5, $6, $7, $8, FALSE
 )
 RETURNING id, code, name, status;
-
--- name: GetTenantByID :one
--- 按主键查询未删除的 Tenant。
-SELECT id, code, name, status
-FROM tenants
-WHERE id = $1
-  AND NOT deleted;
 
 -- name: CreateMembership :one
 -- 在 TenantTx 租户事务内为指定 Tenant 创建 Membership 记录。
@@ -149,13 +132,3 @@ WHERE m.tenant_id = $1
   AND m.identity_id = $2
   AND NOT m.deleted
 LIMIT 1;
-
--- name: BumpMembershipVersion :one
--- 在 TenantTx 租户事务内递增指定 Membership 的版本号以触发网关即时失效。
-UPDATE memberships
-SET version = version + 1,
-    updated_at = $2,
-    updated_by = $3
-WHERE id = $1
-  AND NOT deleted
-RETURNING id, tenant_id, status, version;

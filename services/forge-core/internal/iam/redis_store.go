@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/crane199709/saas-forge-go/sdk/auth"
 	"github.com/crane199709/saas-forge-go/sdk/authctx"
+	"github.com/crane199709/saas-forge-go/sdk/rest"
 	"github.com/redis/go-redis/v9"
 )
 
@@ -46,6 +48,7 @@ type AuthCodeRecord struct {
 	SubjectID     string        `json:"subject_id"`
 	CodeChallenge string        `json:"code_challenge"`
 	Scope         string        `json:"scope"`
+	Nonce         string        `json:"nonce,omitempty"`
 	MembershipID  string        `json:"membership_id,omitempty"`
 	TenantID      string        `json:"tenant_id,omitempty"`
 }
@@ -64,21 +67,25 @@ type RefreshFamily struct {
 	Scope        string        `json:"scope,omitempty"`
 }
 
-// rotateRefreshScript 以原子方式完成 Refresh Token 一次性轮换与重放检测：
-//   - 若旧令牌键不存在，返回 NOT_FOUND；
-//   - 若所属会话族不存在或已撤销，返回 REVOKED；
-//   - 若旧令牌已被标记为 used 或与家族当前活跃哈希不一致，判定为重放攻击：
-//     立即标记整条会话族为 revoked、清空 current_hash，并写入网关侧单会话吊销键（TTL = accessTTL），返回 REPLAY；
-//   - 否则将旧令牌置为 used（保留至过期以持续捕获后续重放）、写入新令牌为 active、推进家族 current_hash 并续期。
-var rotateRefreshScript = redis.NewScript(`
+// TenantAuthStateSnapshot 聚合同步 Tenant 侧 Redis 实时认证状态所需的全部字段。
+type TenantAuthStateSnapshot struct {
+	TenantID          string
+	TenantStatus      string
+	MembershipID      string
+	MembershipStatus  string
+	MembershipVersion int64
+}
+
+// inspectRefreshScript 在不消费当前活跃 Refresh Token 的前提下预检令牌状态：
+//   - 若为已使用的旧令牌（重放攻击），立即原子撤销整条会话族并写入网关吊销键，返回 REPLAY；
+//   - 若为当前唯一活跃令牌，仅返回家族载荷以便上层先完成 DB 与 client_id 校验，避免数据库瞬时抖动误烧令牌。
+var inspectRefreshScript = redis.NewScript(`
 local oldTokKey = KEYS[1]
 local famKeyPrefix = ARGV[1]
-local newTokKey = KEYS[2]
-local revokedKeyPrefix = ARGV[2]
-local oldHash = ARGV[3]
-local newHash = ARGV[4]
-local refreshTTL = tonumber(ARGV[5])
-local accessTTL = tonumber(ARGV[6])
+local revokedPrefix = ARGV[2]
+local revokedSuffix = ARGV[3]
+local oldHash = ARGV[4]
+local accessTTL = tonumber(ARGV[5])
 
 local tokState = redis.call("HGET", oldTokKey, "state")
 local familyID = redis.call("HGET", oldTokKey, "family_id")
@@ -87,8 +94,7 @@ if not tokState or not familyID then
 end
 
 local famKey = famKeyPrefix .. familyID
-local famExists = redis.call("EXISTS", famKey)
-if famExists == 0 then
+if redis.call("EXISTS", famKey) == 0 then
 	return {"REVOKED", familyID}
 end
 
@@ -106,8 +112,52 @@ if tokState ~= "active" or currentHash ~= oldHash then
 	if famTTL < accessTTL then
 		redis.call("EXPIRE", famKey, accessTTL)
 	end
-	local revokedKey = revokedKeyPrefix .. familyID .. ":revoked"
-	redis.call("SET", revokedKey, "1", "EX", accessTTL)
+	redis.call("SET", revokedPrefix .. familyID .. revokedSuffix, "1", "EX", accessTTL)
+	return {"REPLAY", familyID}
+end
+
+return {"ACTIVE", familyID, payload}
+`)
+
+// rotateRefreshScript 以原子方式完成 Refresh Token 一次性轮换与并发重放检测：
+// 即使多个协程同时通过了预检，也只有一个能成功推进 current_hash，其余并发重放将立刻触发整族撤销。
+var rotateRefreshScript = redis.NewScript(`
+local oldTokKey = KEYS[1]
+local newTokKey = KEYS[2]
+local famKeyPrefix = ARGV[1]
+local revokedPrefix = ARGV[2]
+local revokedSuffix = ARGV[3]
+local oldHash = ARGV[4]
+local newHash = ARGV[5]
+local refreshTTL = tonumber(ARGV[6])
+local accessTTL = tonumber(ARGV[7])
+
+local tokState = redis.call("HGET", oldTokKey, "state")
+local familyID = redis.call("HGET", oldTokKey, "family_id")
+if not tokState or not familyID then
+	return {"NOT_FOUND"}
+end
+
+local famKey = famKeyPrefix .. familyID
+if redis.call("EXISTS", famKey) == 0 then
+	return {"REVOKED", familyID}
+end
+
+local revoked = redis.call("HGET", famKey, "revoked")
+local currentHash = redis.call("HGET", famKey, "current_hash")
+local payload = redis.call("HGET", famKey, "payload")
+
+if revoked == "1" then
+	return {"REVOKED", familyID}
+end
+
+if tokState ~= "active" or currentHash ~= oldHash then
+	redis.call("HSET", famKey, "revoked", "1", "current_hash", "")
+	local famTTL = redis.call("TTL", famKey)
+	if famTTL < accessTTL then
+		redis.call("EXPIRE", famKey, accessTTL)
+	end
+	redis.call("SET", revokedPrefix .. familyID .. revokedSuffix, "1", "EX", accessTTL)
 	return {"REPLAY", familyID}
 end
 
@@ -135,6 +185,35 @@ if redis.call("EXISTS", famKey) == 1 then
 end
 redis.call("SET", revokedKey, "1", "EX", accessTTL)
 return 1
+`)
+
+// syncMonotonicVersionScript 按单调递增语义同步版本号，并仅在键缺失或版本号前进时更新状态键，
+// 防止并发登录/刷新读到的旧快照将已递增的版本或已停用的状态覆写回旧值。
+var syncMonotonicVersionScript = redis.NewScript(`
+local verKey = KEYS[1]
+local statusKey1 = KEYS[2]
+local statusKey2 = KEYS[3]
+local newVer = tonumber(ARGV[1])
+local statusVal1 = ARGV[2]
+local statusVal2 = ARGV[3]
+
+local cur = redis.call("GET", verKey)
+local curNum = tonumber(cur)
+if not curNum or newVer > curNum then
+	redis.call("SET", verKey, tostring(newVer))
+	redis.call("SET", statusKey1, statusVal1)
+	if statusKey2 and statusKey2 ~= "" then
+		redis.call("SET", statusKey2, statusVal2, "NX")
+	end
+	return 1
+end
+
+-- 版本未前进时仅补全缺失键，绝不覆写并发管理面可能刚写入的停用状态。
+redis.call("SET", statusKey1, statusVal1, "NX")
+if statusKey2 and statusKey2 ~= "" then
+	redis.call("SET", statusKey2, statusVal2, "NX")
+end
+return 0
 `)
 
 // RedisStore 封装 IAM 在 Redis 中维护的登录票据、授权码、Refresh 会话族及网关实时认证状态键。
@@ -174,9 +253,12 @@ func (r *RedisStore) refreshFamilyKey(realm authctx.Realm, sessionID string) str
 	return r.refreshFamilyKeyPrefix(realm) + sessionID
 }
 
-func (r *RedisStore) sessionRevokedKeyPrefix(realm authctx.Realm) string {
-	// 与 sdk/auth.SessionRevokedKey 的前缀结构保持完全一致（suffix 为 "<sid>:revoked"）。
-	return fmt.Sprintf("%siam:%s:session:", r.prefix, realm)
+// sessionRevokedKeyParts 直接从 sdk/auth.SessionRevokedKey 派生前后缀，保持全仓键格式单一事实来源。
+func (r *RedisStore) sessionRevokedKeyParts(realm authctx.Realm) (prefix, suffix string) {
+	const placeholder = "__SID__"
+	tpl := auth.SessionRevokedKey(r.prefix, realm, placeholder)
+	prefix, suffix, _ = strings.Cut(tpl, placeholder)
+	return prefix, suffix
 }
 
 // SaveLoginTicket 将第一因素登录凭据写入 Redis（仅存摘要键，不存明文令牌）。
@@ -283,6 +365,59 @@ func (r *RedisStore) CreateRefreshFamily(ctx context.Context, fam RefreshFamily,
 	return nil
 }
 
+// GetRefreshFamily 按 Realm 与 SessionID 读取现存未撤销的会话族元数据（供 Tenant Switch 继承 client_id 与 scope）。
+func (r *RedisStore) GetRefreshFamily(ctx context.Context, realm authctx.Realm, sessionID string) (RefreshFamily, bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return RefreshFamily{}, false, nil
+	}
+	vals, err := r.client.HMGet(ctx, r.refreshFamilyKey(realm, sessionID), "revoked", "payload").Result()
+	if err != nil {
+		return RefreshFamily{}, false, fmt.Errorf("iam: get refresh family: %w", err)
+	}
+	if len(vals) != 2 || vals[1] == nil {
+		return RefreshFamily{}, false, nil
+	}
+	if vals[0] != nil && fmt.Sprint(vals[0]) == "1" {
+		return RefreshFamily{}, false, nil
+	}
+	var fam RefreshFamily
+	if err := json.Unmarshal([]byte(fmt.Sprint(vals[1])), &fam); err != nil {
+		return RefreshFamily{}, false, fmt.Errorf("iam: unmarshal refresh family: %w", err)
+	}
+	return fam, true, nil
+}
+
+// InspectRefreshToken 预检 Refresh Token 状态：
+// 检测到已使用旧令牌重放时立即撤销整条会话族并返回 ErrRefreshTokenReplayed；
+// 若当前有效则只返回 RefreshFamily 而不提前烧毁令牌，便于上层先校验 client_id 与数据库状态。
+func (r *RedisStore) InspectRefreshToken(
+	ctx context.Context,
+	realm authctx.Realm,
+	rawToken string,
+	accessTTL time.Duration,
+) (RefreshFamily, error) {
+	if strings.TrimSpace(rawToken) == "" {
+		return RefreshFamily{}, ErrRefreshTokenInvalid
+	}
+	oldHash := sha256Hex(rawToken)
+	revPrefix, revSuffix := r.sessionRevokedKeyParts(realm)
+
+	res, err := inspectRefreshScript.Run(
+		ctx,
+		r.client,
+		[]string{r.refreshTokenKey(realm, oldHash)},
+		r.refreshFamilyKeyPrefix(realm),
+		revPrefix,
+		revSuffix,
+		oldHash,
+		maxSeconds(accessTTL),
+	).Slice()
+	if err != nil {
+		return RefreshFamily{}, fmt.Errorf("iam: inspect refresh token: %w", err)
+	}
+	return parseRefreshScriptResult(res, "ACTIVE")
+}
+
 // RotateRefreshToken 原子轮换 Refresh Token；若检测到旧令牌重放，立即撤销整条会话族并返回 ErrRefreshTokenReplayed。
 func (r *RedisStore) RotateRefreshToken(
 	ctx context.Context,
@@ -295,8 +430,7 @@ func (r *RedisStore) RotateRefreshToken(
 	}
 	oldHash := sha256Hex(oldRawToken)
 	newHash := sha256Hex(newRawToken)
-	refreshSec := maxSeconds(refreshTTL)
-	accessSec := maxSeconds(accessTTL)
+	revPrefix, revSuffix := r.sessionRevokedKeyParts(realm)
 
 	res, err := rotateRefreshScript.Run(
 		ctx,
@@ -306,19 +440,23 @@ func (r *RedisStore) RotateRefreshToken(
 			r.refreshTokenKey(realm, newHash),
 		},
 		r.refreshFamilyKeyPrefix(realm),
-		r.sessionRevokedKeyPrefix(realm),
+		revPrefix,
+		revSuffix,
 		oldHash,
 		newHash,
-		refreshSec,
-		accessSec,
+		maxSeconds(refreshTTL),
+		maxSeconds(accessTTL),
 	).Slice()
 	if err != nil {
 		return RefreshFamily{}, fmt.Errorf("iam: rotate refresh token: %w", err)
 	}
-	if len(res) == 0 {
-		return RefreshFamily{}, errors.New("iam: empty rotate refresh script result")
-	}
+	return parseRefreshScriptResult(res, "OK")
+}
 
+func parseRefreshScriptResult(res []any, successTag string) (RefreshFamily, error) {
+	if len(res) == 0 {
+		return RefreshFamily{}, errors.New("iam: empty refresh script result")
+	}
 	status := fmt.Sprint(res[0])
 	switch status {
 	case "NOT_FOUND":
@@ -327,9 +465,9 @@ func (r *RedisStore) RotateRefreshToken(
 		return RefreshFamily{}, ErrRefreshTokenRevoked
 	case "REPLAY":
 		return RefreshFamily{}, ErrRefreshTokenReplayed
-	case "OK":
+	case successTag:
 		if len(res) < 3 {
-			return RefreshFamily{}, errors.New("iam: malformed rotate refresh payload")
+			return RefreshFamily{}, errors.New("iam: malformed refresh family payload")
 		}
 		var fam RefreshFamily
 		if err := json.Unmarshal([]byte(fmt.Sprint(res[2])), &fam); err != nil {
@@ -337,7 +475,7 @@ func (r *RedisStore) RotateRefreshToken(
 		}
 		return fam, nil
 	default:
-		return RefreshFamily{}, fmt.Errorf("iam: unexpected rotate refresh status %q", status)
+		return RefreshFamily{}, fmt.Errorf("iam: unexpected refresh script status %q", status)
 	}
 }
 
@@ -362,39 +500,134 @@ func (r *RedisStore) RevokeSessionFamily(ctx context.Context, realm authctx.Real
 	return nil
 }
 
-// SyncTenantMembershipState 将 Tenant 状态、Membership 状态与 Membership version 同步到 Redis，供 forge-gateway 实时核对。
-func (r *RedisStore) SyncTenantMembershipState(
-	ctx context.Context,
-	tenantID, tenantStatus, membershipID, membershipStatus string,
-	membershipVersion int64,
-) error {
-	pipe := r.client.Pipeline()
-	pipe.Set(ctx, auth.TenantStatusKey(r.prefix, tenantID), tenantStatus, 0)
-	pipe.Set(ctx, auth.MembershipStatusKey(r.prefix, tenantID, membershipID), membershipStatus, 0)
-	pipe.Set(ctx, auth.MembershipVersionKey(r.prefix, tenantID, membershipID), strconv.FormatInt(membershipVersion, 10), 0)
-	if _, err := pipe.Exec(ctx); err != nil {
+// VerifyActiveSession 与 forge-gateway 使用同一套 Redis 键契约执行单次 MGET 实时核对，
+// 作为 forge-core 的纵深防御：即使请求绕过网关直达本服务，已登出、重放撤销或版本过期的令牌也会立即被拒。
+func (r *RedisStore) VerifyActiveSession(ctx context.Context, p authctx.Principal) error {
+	switch p.Realm {
+	case authctx.RealmTenant:
+		if p.ActiveTenantID == "" || p.MembershipID == "" || p.MembershipVersion <= 0 {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "token missing required tenant membership claims")
+		}
+		keys := []string{
+			auth.MembershipVersionKey(r.prefix, p.ActiveTenantID, p.MembershipID),
+			auth.MembershipStatusKey(r.prefix, p.ActiveTenantID, p.MembershipID),
+			auth.TenantStatusKey(r.prefix, p.ActiveTenantID),
+		}
+		checkSession := p.SessionID != ""
+		if checkSession {
+			keys = append(keys, auth.SessionRevokedKey(r.prefix, authctx.RealmTenant, p.SessionID))
+		}
+		vals, err := r.client.MGet(ctx, keys...).Result()
+		if err != nil {
+			return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "auth state store unavailable").WithCause(err)
+		}
+		if len(vals) != len(keys) {
+			return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "unexpected auth state response length")
+		}
+		if checkSession {
+			if revoked, ok := redisValString(vals[3]); ok && revoked != "" {
+				return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "session revoked")
+			}
+		}
+		if curVer, ok := redisValString(vals[0]); !ok || curVer != strconv.FormatInt(p.MembershipVersion, 10) {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "membership version mismatch")
+		}
+		if memStatus, ok := redisValString(vals[1]); !ok || !auth.MembershipStatusAccessible(memStatus) {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "membership is not active")
+		}
+		if tenStatus, ok := redisValString(vals[2]); !ok || !auth.TenantStatusAccessible(tenStatus) {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "tenant is not active")
+		}
+		return nil
+
+	case authctx.RealmPlatform:
+		if p.OperatorID == "" || p.OperatorVersion <= 0 {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "token missing required operator claims")
+		}
+		keys := []string{
+			auth.OperatorStatusKey(r.prefix, p.OperatorID),
+			auth.OperatorVersionKey(r.prefix, p.OperatorID),
+		}
+		checkSession := p.SessionID != ""
+		if checkSession {
+			keys = append(keys, auth.SessionRevokedKey(r.prefix, authctx.RealmPlatform, p.SessionID))
+		}
+		vals, err := r.client.MGet(ctx, keys...).Result()
+		if err != nil {
+			return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "auth state store unavailable").WithCause(err)
+		}
+		if len(vals) != len(keys) {
+			return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "unexpected auth state response length")
+		}
+		if checkSession {
+			if revoked, ok := redisValString(vals[2]); ok && revoked != "" {
+				return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "session revoked")
+			}
+		}
+		if opStatus, ok := redisValString(vals[0]); !ok || !auth.OperatorStatusAccessible(opStatus) {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator is not active")
+		}
+		if curVer, ok := redisValString(vals[1]); !ok || curVer != strconv.FormatInt(p.OperatorVersion, 10) {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "operator version mismatch")
+		}
+		return nil
+
+	default:
+		return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "unsupported token realm")
+	}
+}
+
+// SyncTenantMembershipState 以单调版本守卫将 Tenant 状态、Membership 状态与 Membership version 同步到 Redis。
+func (r *RedisStore) SyncTenantMembershipState(ctx context.Context, snap TenantAuthStateSnapshot) error {
+	err := syncMonotonicVersionScript.Run(
+		ctx,
+		r.client,
+		[]string{
+			auth.MembershipVersionKey(r.prefix, snap.TenantID, snap.MembershipID),
+			auth.MembershipStatusKey(r.prefix, snap.TenantID, snap.MembershipID),
+			auth.TenantStatusKey(r.prefix, snap.TenantID),
+		},
+		snap.MembershipVersion,
+		snap.MembershipStatus,
+		snap.TenantStatus,
+	).Err()
+	if err != nil {
 		return fmt.Errorf("iam: sync tenant membership state to redis: %w", err)
 	}
 	return nil
 }
 
-// SyncTenantStatus 单独刷新指定 Tenant 的生命周期状态到 Redis（供租户停用/恢复即时生效使用）。
-func (r *RedisStore) SyncTenantStatus(ctx context.Context, tenantID, tenantStatus string) error {
-	if err := r.client.Set(ctx, auth.TenantStatusKey(r.prefix, tenantID), tenantStatus, 0).Err(); err != nil {
-		return fmt.Errorf("iam: sync tenant status to redis: %w", err)
+// SyncOperatorState 以单调版本守卫将 Platform Realm Operator 状态与版本号同步到 Redis。
+func (r *RedisStore) SyncOperatorState(ctx context.Context, operatorID, operatorStatus string, operatorVersion int64) error {
+	err := syncMonotonicVersionScript.Run(
+		ctx,
+		r.client,
+		[]string{
+			auth.OperatorVersionKey(r.prefix, operatorID),
+			auth.OperatorStatusKey(r.prefix, operatorID),
+		},
+		operatorVersion,
+		operatorStatus,
+		"",
+	).Err()
+	if err != nil {
+		return fmt.Errorf("iam: sync operator state to redis: %w", err)
 	}
 	return nil
 }
 
-// SyncOperatorState 将 Platform Realm Operator 状态与 Operator version 同步到 Redis，供 forge-gateway 实时核对。
-func (r *RedisStore) SyncOperatorState(ctx context.Context, operatorID, operatorStatus string, operatorVersion int64) error {
-	pipe := r.client.Pipeline()
-	pipe.Set(ctx, auth.OperatorStatusKey(r.prefix, operatorID), operatorStatus, 0)
-	pipe.Set(ctx, auth.OperatorVersionKey(r.prefix, operatorID), strconv.FormatInt(operatorVersion, 10), 0)
-	if _, err := pipe.Exec(ctx); err != nil {
-		return fmt.Errorf("iam: sync operator state to redis: %w", err)
+func redisValString(raw any) (string, bool) {
+	if raw == nil {
+		return "", false
 	}
-	return nil
+	switch v := raw.(type) {
+	case string:
+		return strings.TrimSpace(v), true
+	case []byte:
+		return strings.TrimSpace(string(v)), true
+	default:
+		return strings.TrimSpace(fmt.Sprint(v)), true
+	}
 }
 
 // generateOpaqueToken 生成 32 字节（256 位熵）URL 安全的随机不透明令牌（用于授权码、登录票据与 Refresh Token）。

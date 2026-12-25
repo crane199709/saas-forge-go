@@ -77,6 +77,7 @@ func registerProtocolRoutes(
 			RedirectURI:         q.Get("redirect_uri"),
 			Scope:               q.Get("scope"),
 			State:               q.Get("state"),
+			Nonce:               q.Get("nonce"),
 			CodeChallenge:       q.Get("code_challenge"),
 			CodeChallengeMethod: q.Get("code_challenge_method"),
 			LoginToken:          loginToken,
@@ -120,7 +121,7 @@ func registerProtocolRoutes(
 				TenantID:     values.Get("tenant_id"),
 			})
 		case "refresh_token":
-			session, err = svc.Refresh(r.Context(), realm, values.Get("refresh_token"))
+			session, err = svc.Refresh(r.Context(), realm, values.Get("refresh_token"), values.Get("client_id"))
 		default:
 			writeOAuth2Error(w, http.StatusBadRequest, "unsupported_grant_type", "only authorization_code and refresh_token are supported")
 			return
@@ -176,6 +177,7 @@ type exchangeRequest struct {
 type refreshRequest struct {
 	Body struct {
 		RefreshToken string `json:"refresh_token" minLength:"1" doc:"Current active refresh token"`
+		ClientID     string `json:"client_id,omitempty" doc:"Optional OAuth2 client identifier for binding verification"`
 	}
 }
 
@@ -186,9 +188,7 @@ type tokenSessionResponse struct {
 }
 
 type membershipsResponse struct {
-	Body struct {
-		Items []TenantMembershipView `json:"items"`
-	}
+	Body rest.Page[TenantMembershipView]
 }
 
 type switchTenantRequest struct {
@@ -208,7 +208,8 @@ type logoutResponse struct {
 }
 
 func registerTenantRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifier) {
-	requireTenant := requireRealmMiddleware(api, verifier, authctx.RealmTenant)
+	requireTenant := requireRealmMiddleware(api, verifier, svc, authctx.RealmTenant)
+	secureCookie := isHTTPSIssuer(svc.RealmIssuer(authctx.RealmTenant))
 
 	huma.Register(api, huma.Operation{
 		OperationID: "iam-auth-login",
@@ -222,7 +223,7 @@ func registerTenantRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifie
 			return nil, err
 		}
 		return &tenantLoginResponse{
-			SetCookie: buildLoginCookie(tenantLoginCookieName, "/iam", res.LoginToken, int(maxSeconds(svc.LoginTicketTTL()))),
+			SetCookie: buildLoginCookie(tenantLoginCookieName, "/iam", res.LoginToken, int(maxSeconds(svc.LoginTicketTTL())), secureCookie),
 			Body:      res,
 		}, nil
 	})
@@ -259,7 +260,7 @@ func registerTenantRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifie
 		Summary:     "Tenant Realm refresh token rotation",
 		Tags:        []string{"IAM Auth"},
 	}, func(ctx context.Context, input *refreshRequest) (*tokenSessionResponse, error) {
-		session, err := svc.Refresh(ctx, authctx.RealmTenant, input.Body.RefreshToken)
+		session, err := svc.Refresh(ctx, authctx.RealmTenant, input.Body.RefreshToken, input.Body.ClientID)
 		if err != nil {
 			return nil, err
 		}
@@ -286,9 +287,13 @@ func registerTenantRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifie
 		if err != nil {
 			return nil, err
 		}
-		resp := &membershipsResponse{}
-		resp.Body.Items = items
-		return resp, nil
+		pageSize := len(items)
+		if pageSize < 1 {
+			pageSize = 1
+		}
+		return &membershipsResponse{
+			Body: rest.NewPage(items, 1, pageSize, int64(len(items))),
+		}, nil
 	})
 
 	huma.Register(api, huma.Operation{
@@ -335,13 +340,14 @@ func registerTenantRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifie
 			return nil, err
 		}
 		return &logoutResponse{
-			SetCookie: buildLoginCookie(tenantLoginCookieName, "/iam", "", -1),
+			SetCookie: buildLoginCookie(tenantLoginCookieName, "/iam", "", -1, secureCookie),
 		}, nil
 	})
 }
 
 func registerPlatformRESTRoutes(api huma.API, svc *Service, verifier *auth.Verifier) {
-	requirePlatform := requireRealmMiddleware(api, verifier, authctx.RealmPlatform)
+	requirePlatform := requireRealmMiddleware(api, verifier, svc, authctx.RealmPlatform)
+	secureCookie := isHTTPSIssuer(svc.RealmIssuer(authctx.RealmPlatform))
 
 	huma.Register(api, huma.Operation{
 		OperationID: "platform-auth-login",
@@ -355,7 +361,7 @@ func registerPlatformRESTRoutes(api huma.API, svc *Service, verifier *auth.Verif
 			return nil, err
 		}
 		return &platformLoginResponse{
-			SetCookie: buildLoginCookie(platformLoginCookieName, "/platform", res.LoginToken, int(maxSeconds(svc.LoginTicketTTL()))),
+			SetCookie: buildLoginCookie(platformLoginCookieName, "/platform", res.LoginToken, int(maxSeconds(svc.LoginTicketTTL())), secureCookie),
 			Body:      res,
 		}, nil
 	})
@@ -390,7 +396,7 @@ func registerPlatformRESTRoutes(api huma.API, svc *Service, verifier *auth.Verif
 		Summary:     "Platform Realm refresh token rotation",
 		Tags:        []string{"Platform Auth"},
 	}, func(ctx context.Context, input *refreshRequest) (*tokenSessionResponse, error) {
-		session, err := svc.Refresh(ctx, authctx.RealmPlatform, input.Body.RefreshToken)
+		session, err := svc.Refresh(ctx, authctx.RealmPlatform, input.Body.RefreshToken, input.Body.ClientID)
 		if err != nil {
 			return nil, err
 		}
@@ -419,14 +425,14 @@ func registerPlatformRESTRoutes(api huma.API, svc *Service, verifier *auth.Verif
 			return nil, err
 		}
 		return &logoutResponse{
-			SetCookie: buildLoginCookie(platformLoginCookieName, "/platform", "", -1),
+			SetCookie: buildLoginCookie(platformLoginCookieName, "/platform", "", -1, secureCookie),
 		}, nil
 	})
 }
 
-// requireRealmMiddleware 为 huma 端点提供纵深防御的本地 JWKS 验签与严格 Realm 隔离，
-// 即使请求绕过网关直达 forge-core，也无法跨 Realm 访问或伪造身份上下文。
-func requireRealmMiddleware(api huma.API, verifier *auth.Verifier, realm authctx.Realm) func(ctx huma.Context, next func(huma.Context)) {
+// requireRealmMiddleware 为 huma 端点提供纵深防御的本地 JWKS 验签、严格 Realm 隔离及 Redis 实时状态核对，
+// 即使请求绕过网关直达 forge-core，已登出、重放撤销或版本过期的令牌也无法继续换票或访问受保护端点。
+func requireRealmMiddleware(api huma.API, verifier *auth.Verifier, svc *Service, realm authctx.Realm) func(ctx huma.Context, next func(huma.Context)) {
 	return func(ctx huma.Context, next func(huma.Context)) {
 		if verifier == nil {
 			_ = huma.WriteErr(api, ctx, http.StatusInternalServerError, "auth verifier not configured",
@@ -442,20 +448,29 @@ func requireRealmMiddleware(api huma.API, verifier *auth.Verifier, realm authctx
 		}
 		principal, err := verifier.Verify(ctx.Context(), rawToken, realm)
 		if err != nil {
-			status := http.StatusUnauthorized
-			if re, ok := errors.AsType[*rest.Error](err); ok {
-				status = re.Status
-			}
-			if status == http.StatusUnauthorized {
-				ctx.SetHeader("WWW-Authenticate", `Bearer error="invalid_token"`)
-			}
-			_ = huma.WriteErr(api, ctx, status, err.Error(), err)
+			writeHumaAuthErr(api, ctx, err)
+			return
+		}
+		if err := svc.VerifyActiveSession(ctx.Context(), principal); err != nil {
+			writeHumaAuthErr(api, ctx, err)
 			return
 		}
 		next(huma.WithContext(ctx, authctx.WithPrincipal(ctx.Context(), principal)))
 	}
 }
 
+func writeHumaAuthErr(api huma.API, ctx huma.Context, err error) {
+	status := http.StatusUnauthorized
+	if re, ok := errors.AsType[*rest.Error](err); ok {
+		status = re.Status
+	}
+	if status == http.StatusUnauthorized {
+		ctx.SetHeader("WWW-Authenticate", `Bearer error="invalid_token"`)
+	}
+	_ = huma.WriteErr(api, ctx, status, err.Error(), err)
+}
+
+// resolveLoginToken 仅从专用请求头或同源 HttpOnly Cookie 提取登录票据，禁止从 URL Query 接收敏感凭据以防日志泄露。
 func resolveLoginToken(r *http.Request, cookieName string) string {
 	if headerVal := strings.TrimSpace(r.Header.Get(loginTokenHeader)); headerVal != "" {
 		return headerVal
@@ -463,7 +478,7 @@ func resolveLoginToken(r *http.Request, cookieName string) string {
 	if cookie, err := r.Cookie(cookieName); err == nil && strings.TrimSpace(cookie.Value) != "" {
 		return strings.TrimSpace(cookie.Value)
 	}
-	return strings.TrimSpace(r.URL.Query().Get("login_token"))
+	return ""
 }
 
 func extractLoginTokenFromHeaders(headerVal, cookieHeader, cookieName string) string {
@@ -481,13 +496,18 @@ func extractLoginTokenFromHeaders(headerVal, cookieHeader, cookieName string) st
 	return ""
 }
 
-func buildLoginCookie(name, path, value string, maxAge int) http.Cookie {
+func isHTTPSIssuer(issuer string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(issuer)), "https://")
+}
+
+func buildLoginCookie(name, path, value string, maxAge int, secure bool) http.Cookie {
 	return http.Cookie{
 		Name:     name,
 		Value:    value,
 		Path:     path,
 		MaxAge:   maxAge,
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	}
 }
@@ -501,6 +521,7 @@ func writeOAuth2Error(w http.ResponseWriter, status int, oauthErr, description s
 	})
 }
 
+// writeMappedOAuth2Error 按 RFC 6749 §5.2 / OAuth 2.1 规范将领域错误映射为标准 /oauth2/token 错误响应。
 func writeMappedOAuth2Error(w http.ResponseWriter, err error) {
 	re, ok := errors.AsType[*rest.Error](err)
 	if !ok {
@@ -510,13 +531,12 @@ func writeMappedOAuth2Error(w http.ResponseWriter, err error) {
 	switch re.Code {
 	case CodeAuthInvalidClient:
 		writeOAuth2Error(w, http.StatusBadRequest, "invalid_client", re.Detail)
-	case CodeAuthInvalidGrant, rest.CodeAuthInvalidToken, rest.CodeAuthExpiredToken:
+	case CodeAuthInvalidGrant, rest.CodeAuthInvalidToken, rest.CodeAuthExpiredToken,
+		CodeAuthTenantAccessDenied, CodeAuthAccountDisabled, CodeAuthTenantSelectionRequired:
 		writeOAuth2Error(w, http.StatusBadRequest, "invalid_grant", re.Detail)
-	case CodeAuthTenantAccessDenied, CodeAuthAccountDisabled, CodeAuthTenantSelectionRequired:
-		writeOAuth2Error(w, http.StatusForbidden, "access_denied", re.Detail)
 	case rest.CodeSystemUnavailable:
 		writeOAuth2Error(w, http.StatusServiceUnavailable, "temporarily_unavailable", re.Detail)
 	default:
-		writeOAuth2Error(w, re.Status, "invalid_request", re.Detail)
+		writeOAuth2Error(w, http.StatusBadRequest, "invalid_request", re.Detail)
 	}
 }

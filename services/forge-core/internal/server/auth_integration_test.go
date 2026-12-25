@@ -216,20 +216,22 @@ func TestForgeCoreDualRealmAuthSchemaRLSandOpenAPI(t *testing.T) {
 			loginCookie = c
 		}
 	}
-	if loginCookie == nil || !loginCookie.HttpOnly {
-		t.Fatalf("expected HttpOnly forge_tenant_login cookie on login")
+	if loginCookie == nil || !loginCookie.HttpOnly || !loginCookie.Secure {
+		t.Fatalf("expected HttpOnly+Secure forge_tenant_login cookie for https issuer, got %+v", loginCookie)
 	}
 	_ = loginResp.Body.Close()
 
 	verifier := "inprocess-pkce-verifier-0000000000000000000000001"
 	sum := sha256.Sum256([]byte(verifier))
 	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	const wantNonce = "nonce-replay-guard-2026"
 
 	authzURL := ts.URL + "/iam/oauth2/authorize?" + url.Values{
 		"response_type":         {"code"},
 		"client_id":             {tenantClientID},
 		"redirect_uri":          {tenantRedirectURI},
 		"state":                 {"st-cookie"},
+		"nonce":                 {wantNonce},
 		"code_challenge":        {challenge},
 		"code_challenge_method": {"S256"},
 	}.Encode()
@@ -281,6 +283,38 @@ func TestForgeCoreDualRealmAuthSchemaRLSandOpenAPI(t *testing.T) {
 	if sub, _ := parsed.Subject(); sub != identity.ID.String() {
 		t.Fatalf("jwt sub = %q, want %q", sub, identity.ID.String())
 	}
+	var gotNonce string
+	if err := parsed.Get("nonce", &gotNonce); err != nil || gotNonce != wantNonce {
+		t.Fatalf("jwt nonce = %q (err=%v), want %q", gotNonce, err, wantNonce)
+	}
+
+	// 验证列表接口遵循 ADR-0005 返回 {items, page} 契约。
+	memReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/iam/v1/auth/memberships", nil)
+	memReq.Header.Set("Authorization", "Bearer "+session.AccessToken)
+	memResp, err := client.Do(memReq)
+	if err != nil {
+		t.Fatalf("GET memberships: %v", err)
+	}
+	defer func() { _ = memResp.Body.Close() }()
+	var memPage rest.Page[iam.TenantMembershipView]
+	if err := json.NewDecoder(memResp.Body).Decode(&memPage); err != nil {
+		t.Fatalf("decode memberships page: %v", err)
+	}
+	if len(memPage.Items) != 2 || memPage.Page.Total != 2 || memPage.Page.Number != 1 || memPage.Page.HasMore {
+		t.Fatalf("unexpected memberships page: %+v", memPage)
+	}
+
+	// 验证纵深防御：直接访问 forge-core 登出后，即使绕过网关也不能用已登出的 Access Token 调 SwitchTenant 洗白换新会话。
+	directLogoutResp := corePostJSON(t, client, ts.URL+"/iam/v1/auth/logout", map[string]string{}, session.AccessToken)
+	defer func() { _ = directLogoutResp.Body.Close() }()
+	if directLogoutResp.StatusCode != http.StatusNoContent {
+		t.Fatalf("direct logout status = %d, want 204", directLogoutResp.StatusCode)
+	}
+	directSwitchResp := corePostJSON(t, client, ts.URL+"/iam/v1/auth/switch", map[string]string{
+		"tenant_id": tenantB.ID.String(),
+	}, session.AccessToken)
+	defer func() { _ = directSwitchResp.Body.Close() }()
+	coreAssertProblem(t, directSwitchResp, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
 
 	// 验证健康检查返回 200 ok。
 	healthResp, err := client.Get(ts.URL + "/healthz")

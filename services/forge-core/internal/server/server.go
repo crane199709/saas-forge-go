@@ -8,6 +8,7 @@ import (
 	"net/http"
 
 	"github.com/crane199709/saas-forge-go/sdk"
+	"github.com/crane199709/saas-forge-go/sdk/authctx"
 	"github.com/crane199709/saas-forge-go/sdk/rest"
 	"github.com/crane199709/saas-forge-go/sdk/telemetry"
 	"github.com/crane199709/saas-forge-go/services/forge-core/internal/health"
@@ -106,11 +107,11 @@ func (s *Server) IAM() *iam.Service {
 
 // BuildIAMServiceFromConfig 从强类型配置与已初始化的数据库连接池、RedisStore 构造双 Realm IAM 服务。
 func BuildIAMServiceFromConfig(cfg Config, store *iam.Store, redisStore *iam.RedisStore) (*iam.Service, error) {
-	tenantSigner, err := cfg.Auth.Tenant.BuildRealmSigner("tenant")
+	tenantSigner, err := cfg.Auth.Tenant.BuildRealmSigner(authctx.RealmTenant)
 	if err != nil {
 		return nil, fmt.Errorf("server: build tenant realm signer: %w", err)
 	}
-	platformSigner, err := cfg.Auth.Platform.BuildRealmSigner("platform")
+	platformSigner, err := cfg.Auth.Platform.BuildRealmSigner(authctx.RealmPlatform)
 	if err != nil {
 		return nil, fmt.Errorf("server: build platform realm signer: %w", err)
 	}
