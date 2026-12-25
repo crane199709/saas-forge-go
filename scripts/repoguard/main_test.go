@@ -175,3 +175,32 @@ linters:
 		t.Errorf("unexpected violation message: %s", violations[0].Message)
 	}
 }
+
+// TestCheckNoStaleJavaRefs_RejectsRealPastMigratedStandards 复现提交 de6eaea 迁入旧规范与模板时的真实残留，
+// 验证 Checkstyle、FORGE_MANIFEST_TOKEN 与旧仓库链接都会被拦截。
+func TestCheckNoStaleJavaRefs_RejectsRealPastMigratedStandards(t *testing.T) {
+	dir := t.TempDir()
+	stdDir := filepath.Join(dir, "docs", "standards")
+	tplDir := filepath.Join(dir, "frontend", "packages", "sub-app-kit", "templates")
+	if err := os.MkdirAll(stdDir, 0o755); err != nil {
+		t.Fatalf("mkdir standards: %v", err)
+	}
+	if err := os.MkdirAll(tplDir, 0o755); err != nil {
+		t.Fatalf("mkdir templates: %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(stdDir, "sub-app.md"), []byte("使用 FORGE_MANIFEST_TOKEN 和 Checkstyle\n"), 0o600); err != nil {
+		t.Fatalf("write sub-app.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(tplDir, "AGENTS.md"), []byte("详见 https://github.com/crane199709/saas-forge/blob/main/CHANGELOG.md\n"), 0o600); err != nil {
+		t.Fatalf("write templates/AGENTS.md: %v", err)
+	}
+
+	violations, err := checkNoStaleJavaRefs(dir)
+	if err != nil {
+		t.Fatalf("checkNoStaleJavaRefs error: %v", err)
+	}
+	if len(violations) != 3 {
+		t.Fatalf("expected 3 violations, got %d: %v", len(violations), violations)
+	}
+}

@@ -76,6 +76,13 @@ func run(root string, now time.Time, stdout, stderr io.Writer) error {
 	}
 	all = append(all, vDepguard...)
 
+	vStale, err := checkNoStaleJavaRefs(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 执行 no-stale-java-refs 检查失败: %v\n", err)
+		return err
+	}
+	all = append(all, vStale...)
+
 	if len(all) > 0 {
 		sort.Slice(all, func(i, j int) bool {
 			if all[i].File != all[j].File {
@@ -409,6 +416,75 @@ func checkDepguardRootGlobs(root string) ([]violation, error) {
 					),
 				})
 			}
+		}
+	}
+	return violations, nil
+}
+
+// staleJavaToken 定义已从 Go 重构仓库彻底移除的旧 Java 栈/旧仓库残留标识及其替代规范提示。
+type staleJavaToken struct {
+	token string
+	hint  string
+}
+
+var staleJavaTokens = []staleJavaToken{
+	{token: "mvnw", hint: "改用 Go 工具链命令（make build / make lint / go test -race）"},
+	{token: "Checkstyle", hint: "改用 golangci-lint（含 depguard / forbidigo）"},
+	{token: "forge-dependencies", hint: "改用独立的 sdk/go.mod 与按需导入的 Forge SDK 子包"},
+	{token: "FORGE_MANIFEST_TOKEN", hint: "改用 GLOSSARY.md 定义的 Service Credential（服务凭证）"},
+	{token: "github.com/crane199709/saas-forge/", hint: "改指向当前 Go 仓库 github.com/crane199709/saas-forge-go/"},
+}
+
+// checkNoStaleJavaRefs 扫描对外发布的规范与脚手架模板（docs/standards、sub-app-kit/templates），
+// 防止从旧仓库迁移文档或模板时遗留 Maven/Checkstyle/FORGE_MANIFEST_TOKEN 或旧仓库链接。
+func checkNoStaleJavaRefs(root string) ([]violation, error) {
+	scanDirs := []string{
+		filepath.Join(root, "docs", "standards"),
+		filepath.Join(root, "frontend", "packages", "sub-app-kit", "templates"),
+	}
+
+	var violations []violation
+	for _, base := range scanDirs {
+		if _, err := os.Stat(base); errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() {
+				if shouldSkipDir(d.Name()) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			rel, err := filepath.Rel(root, path)
+			if err != nil {
+				rel = path
+			}
+			rel = filepath.ToSlash(rel)
+
+			lines := strings.Split(string(raw), "\n")
+			for i, line := range lines {
+				for _, st := range staleJavaTokens {
+					if strings.Contains(line, st.token) {
+						violations = append(violations, violation{
+							File:    rel,
+							Line:    i + 1,
+							Rule:    "no-stale-java-refs",
+							Message: fmt.Sprintf("检测到旧 Java 栈或旧仓库残留 %q；请%s", st.token, st.hint),
+						})
+					}
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
 	}
 	return violations, nil
