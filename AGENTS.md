@@ -35,6 +35,9 @@
 | :--- | :--- | :--- |
 | Go 源码注释必须使用中文（跳过生成文件与工具指令） | Lint / CI | `scripts/repoguard`（`zh-comments`），接入 `make check-guards` / `make lint` |
 | 禁止直接调用 `pgx.ParseConfig` / `pgxpool.ParseConfig` 泄露含密码 DSN | 架构 + Lint | `sdk/db/dsn.go` 单一脱敏封装 + `.golangci.yml` `forbidigo` + `sdk/db/db_test.go` |
+| HTTP panic 恢复中间件统一复用单一实现（禁止各服务重复手写） | 架构 + 测试 | `sdk/rest.RecoverMiddleware` 单一实现（`sdk/rest/api.go`）+ `sdk/rest/rest_test.go` |
+| 生产代码禁止直用 `http.DefaultTransport` / `http.DefaultClient`（防断言 panic 与无超时连接池） | 架构 + Lint | `sdk/rest.CloneDefaultTransport` 单一入口（`sdk/rest/httpclient.go`）+ `.golangci.yml` `forbidigo` + `sdk/rest/httpclient_test.go` |
+| 多模块 `go.mod` 与 `go.work` 双向同步并自动纳入 `Makefile` 门禁 | 架构 + Lint | `Makefile` 动态读取 `go.work`（单一事实来源）+ `scripts/repoguard`（`gowork-all-modules`） |
 | 功能包 `sqlcgen` 须隐藏于 `<feature>/internal/sqlcgen` | 架构 + Lint | Go 编译器 `internal/` 可见性 + `scripts/repoguard`（`sqlc-internal-out`） |
 | 模块/SDK 依赖边界与禁用栈（ORM、Nacos、RocketMQ、`sdk` 禁引 `testkit`/`testcontainers`） | 架构 + Lint | `make check-sdk-deps` + `.golangci.yml` `depguard` + `scripts/repoguard`（`depguard-root-glob`） |
 | 错误链包装、HTTP Body 释放、上下文传递与防结构体持有 `context.Context` | Lint / CI | `.golangci.yml`（`errorlint`、`bodyclose`、`noctx`、`containedctx`、`rowserrcheck`、`sqlclosecheck`） |

@@ -5,7 +5,8 @@
 ## Unreleased
 
 ### Added
-- **防呆静态检查门禁补强**：在 `.golangci.yml` 新增 `bodyclose`、`containedctx`、`errorlint`、`noctx`（仅生产代码强制）与 `depguard` `sdk-no-testkit` 规则，覆盖 HTTP 响应体关闭、禁止结构体保存 `context.Context`、错误链 `%w`/`errors.Is` 检查及 SDK 生产模块依赖隔离。
+- **防呆静态检查门禁补强**：在 `.golangci.yml` 新增 `bodyclose`、`containedctx`、`errorlint`、`noctx`（仅生产代码强制）、`forbidigo`（禁直用 `http.DefaultTransport` / `http.DefaultClient`）与 `depguard` `sdk-no-testkit` 规则；在 `scripts/repoguard` 新增 `gowork-all-modules` 守卫，校验仓库全部 `go.mod` 与 `go.work` 双向同步。
+- **SDK 统一 HTTP 基础设施入口**：在 `sdk/rest` 导出 `RecoverMiddleware` 与 `CloneDefaultTransport`，作为 HTTP panic 恢复与默认连接池克隆的唯一实现，消除网关与业务服务间的重复代码及不安全零值回退。
 - **仓库静态守卫（`repoguard`）与 `forbidigo` 门禁**：新增 `scripts/repoguard`（接入 `make check-guards` / `make lint`）与 `.golangci.yml` `forbidigo` 规则，强制检查手写 Go 中文注释（`zh-comments`）、禁止直调 `pgx*.ParseConfig` 泄露 DSN、校验 `sqlc.yaml` 私有目录布局（`sqlc-internal-out`）、校验 `depguard` 根目录通配（`depguard-root-glob`）及清理对外规范/模板中的旧 Java 栈残留（`no-stale-java-refs`），并在 `AGENTS.md` 维护规则与执行手段对照表。
 - **前端工作区迁入**：迁入 Vue 3 + Module Federation 前端工作区（`apps/shell`、`apps/demo-sub-app`、`@crane199709/sdk`、`@crane199709/ui`、`@crane199709/sub-app-kit`）及 `docs/standards/sub-app.md`。
 - **OpenAPI 3.1 客户端生成流水线**：在 `@crane199709/sdk` 新增 `pnpm generate:openapi` / `pnpm check:openapi`（基于 `openapi-typescript` + `openapi-fetch`），由后端 OpenAPI 3.1 规范自动生成强类型定义与客户端，禁止手写业务接口 DTO。
