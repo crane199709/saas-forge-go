@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // violation 表示单条仓库门禁违规记录，包含文件、行号、规则名与可执行修复提示。
@@ -59,6 +61,13 @@ func run(root string, now time.Time, stdout, stderr io.Writer) error {
 		return err
 	}
 	all = append(all, vZh...)
+
+	vSQLC, err := checkSQLCInternalOut(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 执行 sqlc-internal-out 检查失败: %v\n", err)
+		return err
+	}
+	all = append(all, vSQLC...)
 
 	if len(all) > 0 {
 		sort.Slice(all, func(i, j int) bool {
@@ -289,4 +298,52 @@ func hasHanRune(s string) bool {
 		}
 	}
 	return false
+}
+
+// sqlcConfig 仅解析 sqlc.yaml 中与生成目录边界相关的字段。
+type sqlcConfig struct {
+	SQL []struct {
+		Gen struct {
+			Go struct {
+				Out string `yaml:"out"`
+			} `yaml:"go"`
+		} `yaml:"gen"`
+	} `yaml:"sql"`
+}
+
+// checkSQLCInternalOut 校验 sqlc.yaml 中所有 Go 生成目录均位于功能包私有的 internal/sqlcgen 下，
+// 配合 Go 编译器 internal/ 可见性规则防止其他功能包绕过 Service 接口直接导入 sqlc 生成代码。
+func checkSQLCInternalOut(root string) ([]violation, error) {
+	cfgPath := filepath.Join(root, "sqlc.yaml")
+	raw, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 sqlc.yaml 失败: %w", err)
+	}
+
+	var cfg sqlcConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("解析 sqlc.yaml 失败: %w", err)
+	}
+
+	var violations []violation
+	for idx, entry := range cfg.SQL {
+		out := strings.Trim(filepath.ToSlash(strings.TrimSpace(entry.Gen.Go.Out)), "/")
+		if out == "" {
+			continue
+		}
+		if !strings.HasSuffix(out, "/internal/sqlcgen") {
+			violations = append(violations, violation{
+				File: "sqlc.yaml",
+				Rule: "sqlc-internal-out",
+				Message: fmt.Sprintf(
+					"第 %d 项 gen.go.out=%q 暴露在功能包私有目录之外，同服务其他包可直接导入绕过 Service 接口；请改为 <功能包路径>/internal/sqlcgen（例如 services/forge-core/internal/<feature>/internal/sqlcgen）",
+					idx+1, out,
+				),
+			})
+		}
+	}
+	return violations, nil
 }

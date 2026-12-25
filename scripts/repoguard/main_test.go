@@ -108,3 +108,37 @@ func G() {}
 		t.Fatalf("valid allow directive should not fail: %s", stderr.String())
 	}
 }
+
+// TestCheckSQLCInternalOut_RejectsRealPastExposedSQLCGen 复现提交 9c5e06c 的真实 sqlc.yaml 错误，
+// 验证未放入 <feature>/internal/sqlcgen 的生成路径会被拦截。
+func TestCheckSQLCInternalOut_RejectsRealPastExposedSQLCGen(t *testing.T) {
+	dir := t.TempDir()
+	badSQLC := `version: "2"
+sql:
+  - engine: "postgresql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "services/forge-core/internal/health/sqlcgen"
+  - engine: "postgresql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "examples/demo-service/internal/health/internal/sqlcgen"
+`
+	if err := os.WriteFile(filepath.Join(dir, "sqlc.yaml"), []byte(badSQLC), 0o600); err != nil {
+		t.Fatalf("write sqlc.yaml: %v", err)
+	}
+
+	violations, err := checkSQLCInternalOut(dir)
+	if err != nil {
+		t.Fatalf("checkSQLCInternalOut error: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation, got %d: %v", len(violations), violations)
+	}
+	if !strings.Contains(violations[0].Message, "services/forge-core/internal/health/sqlcgen") ||
+		!strings.Contains(violations[0].Message, "/internal/sqlcgen") {
+		t.Errorf("unexpected violation message: %s", violations[0].Message)
+	}
+}
