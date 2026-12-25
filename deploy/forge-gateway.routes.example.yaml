@@ -13,6 +13,8 @@ services:
       - methods: [GET]
         path: /iam/oauth2/jwks
       - methods: [POST]
+        path: /iam/oauth2/token
+      - methods: [POST]
         path: /iam/v1/auth/login
       - methods: [POST]
         path: /iam/v1/auth/exchange
@@ -27,7 +29,11 @@ services:
       - methods: [GET]
         path: /platform/.well-known/**
       - methods: [GET]
+        path: /platform/oauth2/authorize
+      - methods: [GET]
         path: /platform/oauth2/jwks
+      - methods: [POST]
+        path: /platform/oauth2/token
       - methods: [POST]
         path: /platform/v1/auth/login
       - methods: [POST]

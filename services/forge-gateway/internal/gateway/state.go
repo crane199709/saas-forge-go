@@ -56,13 +56,23 @@ func (v *RedisStateVerifier) verifyTenantPrincipal(ctx context.Context, p authct
 		auth.MembershipStatusKey(v.prefix, p.ActiveTenantID, p.MembershipID),
 		auth.TenantStatusKey(v.prefix, p.ActiveTenantID),
 	}
+	checkSession := p.SessionID != ""
+	if checkSession {
+		keys = append(keys, auth.SessionRevokedKey(v.prefix, authctx.RealmTenant, p.SessionID))
+	}
 	vals, err := v.client.MGet(ctx, keys...).Result()
 	if err != nil {
 		// Redis 故障不得转换为 401：前端收到 401 会自动刷新令牌，而刷新同样依赖 Redis，容易导致雪崩或误登出。
 		return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "auth state store unavailable").WithCause(err)
 	}
-	if len(vals) != 3 {
+	if len(vals) != len(keys) {
 		return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "unexpected auth state response length")
+	}
+
+	if checkSession {
+		if revoked, ok := redisStringValue(vals[3]); ok && revoked != "" {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "session revoked")
+		}
 	}
 
 	currentVersion, ok := redisStringValue(vals[0])
@@ -92,12 +102,22 @@ func (v *RedisStateVerifier) verifyPlatformPrincipal(ctx context.Context, p auth
 		auth.OperatorStatusKey(v.prefix, p.OperatorID),
 		auth.OperatorVersionKey(v.prefix, p.OperatorID),
 	}
+	checkSession := p.SessionID != ""
+	if checkSession {
+		keys = append(keys, auth.SessionRevokedKey(v.prefix, authctx.RealmPlatform, p.SessionID))
+	}
 	vals, err := v.client.MGet(ctx, keys...).Result()
 	if err != nil {
 		return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "auth state store unavailable").WithCause(err)
 	}
-	if len(vals) != 2 {
+	if len(vals) != len(keys) {
 		return rest.NewError(http.StatusServiceUnavailable, rest.CodeSystemUnavailable, "unexpected auth state response length")
+	}
+
+	if checkSession {
+		if revoked, ok := redisStringValue(vals[2]); ok && revoked != "" {
+			return rest.NewError(http.StatusUnauthorized, rest.CodeAuthInvalidToken, "session revoked")
+		}
 	}
 
 	operatorStatus, ok := redisStringValue(vals[0])

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+
+	"github.com/crane199709/saas-forge-go/sdk/authctx"
 )
 
 const (
@@ -99,4 +101,11 @@ func OperatorStatusKey(prefix, operatorID string) string {
 // TenantRateLimitKey 返回网关按 Tenant 执行限流时在 Redis 中使用的窗口计数键名。
 func TenantRateLimitKey(prefix, tenantID string) string {
 	return fmt.Sprintf("%sgateway:ratelimit:tenant:%s", prefix, tenantID)
+}
+
+// SessionRevokedKey 返回 Redis 中存放单会话（sid）吊销标记的键名。
+// 登出或 Refresh Token 重放撤销整条会话族时由 forge-core 写入（TTL 与 Access Token 有效期对齐），
+// forge-gateway 在同一发 MGET 中核对，实现单会话即时失效且不影响同一主体其他设备会话。
+func SessionRevokedKey(prefix string, realm authctx.Realm, sessionID string) string {
+	return fmt.Sprintf("%siam:%s:session:%s:revoked", prefix, realm, sessionID)
 }

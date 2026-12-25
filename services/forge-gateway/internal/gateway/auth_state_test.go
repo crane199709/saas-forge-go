@@ -243,6 +243,45 @@ func TestGatewayInternalBlockDualRealmAndRedisImmediateInvalidation(t *testing.T
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorVersionKey(isolated.Prefix, operatorID), "3")
 	mustSetRedis(t, ctx, isolated.Client, auth.OperatorStatusKey(isolated.Prefix, operatorID), "disabled")
 	doProblemReq(http.MethodGet, "/platform/v1/tenants", platformToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	mustSetRedis(t, ctx, isolated.Client, auth.OperatorStatusKey(isolated.Prefix, operatorID), auth.OperatorStatusActive)
+
+	// 7b. 单会话（sid）吊销：标记某会话已吊销后仅该会话令牌立即失效，同一主体的其他设备会话不受影响。
+	tenantTokenOtherSession := tenantIssuer.sign(t, map[string]any{
+		"sub":                       identityID,
+		auth.ClaimRealm:             string(authctx.RealmTenant),
+		auth.ClaimTenantID:          tenantID,
+		auth.ClaimIdentityID:        identityID,
+		auth.ClaimMembershipID:      membershipID,
+		auth.ClaimMembershipVersion: 1,
+		auth.ClaimSessionID:         "sess-2",
+	}, time.Now().Add(5*time.Minute))
+
+	mustSetRedis(t, ctx, isolated.Client, auth.SessionRevokedKey(isolated.Prefix, authctx.RealmTenant, "sess-1"), "1")
+	doProblemReq(http.MethodGet, "/demo/v1/orders", tenantToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	resp = doReq(http.MethodGet, "/demo/v1/orders", tenantTokenOtherSession)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("other active tenant session status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
+	if err := isolated.Client.Del(ctx, auth.SessionRevokedKey(isolated.Prefix, authctx.RealmTenant, "sess-1")).Err(); err != nil {
+		t.Fatalf("redis DEL tenant session revoked: %v", err)
+	}
+
+	platformTokenOtherSession := platformIssuer.sign(t, map[string]any{
+		"sub":                     operatorID,
+		auth.ClaimRealm:           string(authctx.RealmPlatform),
+		auth.ClaimOperatorID:      operatorID,
+		auth.ClaimOperatorVersion: 3,
+		auth.ClaimSessionID:       "psess-2",
+	}, time.Now().Add(5*time.Minute))
+
+	mustSetRedis(t, ctx, isolated.Client, auth.SessionRevokedKey(isolated.Prefix, authctx.RealmPlatform, "psess-1"), "1")
+	doProblemReq(http.MethodGet, "/platform/v1/tenants", platformToken, http.StatusUnauthorized, rest.CodeAuthInvalidToken)
+	resp = doReq(http.MethodGet, "/platform/v1/tenants", platformTokenOtherSession)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("other active platform session status = %d, want 200", resp.StatusCode)
+	}
+	_ = resp.Body.Close()
 
 	// 8. 未配置 StateChecker 时必须 fail-closed 返回 503，绝不静默跳过即时失效检查。
 	noStateGW, err := gateway.New(gateway.Options{

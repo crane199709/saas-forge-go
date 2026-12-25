@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/crane199709/saas-forge-go/sdk/auth"
+	"github.com/crane199709/saas-forge-go/sdk/authctx"
 )
 
 func TestStateKeysAndAccessibility(t *testing.T) {
@@ -43,6 +44,12 @@ func TestStateKeysAndAccessibility(t *testing.T) {
 	}
 	if got, want := auth.TenantRateLimitKey("t:1:", "ten-1"), "t:1:gateway:ratelimit:tenant:ten-1"; got != want {
 		t.Errorf("TenantRateLimitKey = %q, want %q", got, want)
+	}
+	if got, want := auth.SessionRevokedKey("t:1:", authctx.RealmTenant, "sess-1"), "t:1:iam:tenant:session:sess-1:revoked"; got != want {
+		t.Errorf("SessionRevokedKey(tenant) = %q, want %q", got, want)
+	}
+	if got, want := auth.SessionRevokedKey("t:1:", authctx.RealmPlatform, "psess-1"), "t:1:iam:platform:session:psess-1:revoked"; got != want {
+		t.Errorf("SessionRevokedKey(platform) = %q, want %q", got, want)
 	}
 
 	// 验证 ForwardedSecurityHeaders 返回的是独立副本，外部修改不会污染后续调用。

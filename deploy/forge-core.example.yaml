@@ -1,0 +1,42 @@
+# forge-core 主配置示例（敏感密钥与数据库连接串建议通过环境变量或独立密钥文件注入，代码中不设默认值）。
+server:
+  listen_addr: ":8101"
+  read_header_timeout: 10s
+  idle_timeout: 120s
+  shutdown_timeout: 15s
+
+database:
+  migrator_dsn: "postgres://core_migrator:core_migrator@127.0.0.1:5432/forge?sslmode=disable"
+  app_dsn: "postgres://core_app:core_app@127.0.0.1:5432/forge?sslmode=disable"
+  max_conns: 20
+  discovery_max_conns: 8
+
+redis:
+  addr: "127.0.0.1:6379"
+  db: 0
+
+auth:
+  access_token_ttl: 15m
+  refresh_token_ttl: 168h
+  auth_code_ttl: 60s
+  login_ticket_ttl: 5m
+  tenant:
+    issuer: "http://localhost:8080/iam"
+    key_id: "tenant-rsa-2026-01"
+    private_key_file: "./deploy/secrets/tenant-rsa-private.pem"
+    clients:
+      - client_id: "tenant-shell"
+        redirect_uris:
+          - "http://localhost:5173/auth/callback"
+        scopes: ["tenant"]
+  platform:
+    issuer: "http://localhost:8080/platform"
+    key_id: "platform-rsa-2026-01"
+    private_key_file: "./deploy/secrets/platform-rsa-private.pem"
+    clients:
+      - client_id: "platform-shell"
+        redirect_uris:
+          - "http://localhost:5174/auth/callback"
+        scopes: ["platform"]
+
+log_level: "info"

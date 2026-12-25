@@ -11,6 +11,23 @@ sql:
         emit_interface: false
         emit_json_tags: false
   - engine: "postgresql"
+    schema: "services/forge-core/migrations"
+    queries: "services/forge-core/internal/iam/sql/query.sql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "services/forge-core/internal/iam/internal/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_interface: false
+        emit_json_tags: false
+        overrides:
+          - db_type: "uuid"
+            go_type:
+              import: "github.com/google/uuid"
+              type: "UUID"
+          - db_type: "timestamptz"
+            go_type: "time.Time"
+  - engine: "postgresql"
     schema: "examples/demo-service/internal/health/sql/schema.sql"
     queries: "examples/demo-service/internal/health/sql/query.sql"
     gen:
