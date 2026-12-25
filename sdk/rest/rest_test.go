@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -394,4 +395,20 @@ func TestREST_PanicRecoveryAndWriteProblemEdgeCasesAndLocaleCaseInsensitive(t *t
 	if strings.Contains(rec.Body.String(), "secret-internal-panic-value") {
 		t.Errorf("panic response leaked panic value: %s", rec.Body.String())
 	}
+}
+
+// TestRecoverMiddleware_RepanicsAbortHandler 验证共享的 RecoverMiddleware 不会吞掉
+// net/http 用来静默中断连接的哨兵 panic（http.ErrAbortHandler）。
+func TestRecoverMiddleware_RepanicsAbortHandler(t *testing.T) {
+	handler := rest.RecoverMiddleware(nil, nil)(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+		panic(http.ErrAbortHandler)
+	}))
+
+	defer func() {
+		rec := recover()
+		if err, ok := rec.(error); !ok || !errors.Is(err, http.ErrAbortHandler) {
+			t.Fatalf("expected http.ErrAbortHandler to be re-panicked, got %v", rec)
+		}
+	}()
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/abort", nil))
 }

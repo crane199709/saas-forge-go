@@ -350,30 +350,8 @@ func (g *Gateway) buildHandler() http.Handler {
 	}
 
 	core := http.HandlerFunc(g.serveHTTP)
-	recovered := g.recoverMiddleware(core)
+	recovered := rest.RecoverMiddleware(g.catalog, g.logger)(core)
 	return telemetry.HTTPMiddleware("forge-gateway", traceOpts...)(recovered)
-}
-
-func (g *Gateway) recoverMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
-					panic(rec)
-				}
-				g.logger.ErrorContext(r.Context(), "网关请求处理发生未捕获 panic",
-					"method", r.Method,
-					"path", r.URL.Path,
-				)
-				rest.WriteProblem(w, r, g.catalog, rest.NewError(
-					http.StatusInternalServerError,
-					rest.CodeSystemInternal,
-					"internal server error",
-				))
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
 }
 
 func (g *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) {

@@ -97,28 +97,7 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 
 	// 在追踪 span 内捕获下游 handler 触发的 panic，避免进程崩溃或输出不安全的纯文本堆栈，
 	// 而是统一返回携带 X-Trace-Id 的 500 RFC 9457 Problem Details。
-	router.Use(func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			defer func() {
-				if rec := recover(); rec != nil {
-					// http.ErrAbortHandler 是 Go net/http 用来主动静默中断连接的哨兵 panic，
-					// 必须原样重新抛出，不能吞掉。
-					if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
-						panic(rec)
-					}
-					if cfg.Logger != nil {
-						cfg.Logger.ErrorContext(r.Context(), "http handler panic recovered", "path", r.URL.Path, "method", r.Method)
-					}
-					WriteProblem(w, r, catalog, NewError(
-						http.StatusInternalServerError,
-						CodeSystemInternal,
-						"internal server error",
-					))
-				}
-			}()
-			next.ServeHTTP(w, r)
-		})
-	})
+	router.Use(RecoverMiddleware(catalog, cfg.Logger))
 
 	// 若传入的是顶层 *chi.Mux，则覆盖默认的纯文本 404/405 响应，统一改为 Problem Details 格式。
 	if mux, ok := router.(*chi.Mux); ok {
@@ -146,6 +125,34 @@ func NewAPI(router chi.Router, cfg APIConfig) *API {
 		huma:    api,
 		router:  router,
 		catalog: catalog,
+	}
+}
+
+// RecoverMiddleware 返回全仓统一的 HTTP panic 恢复中间件，供基于 chi/huma 的业务服务与原生 net/http 网关共同复用：
+// 1. 识别并原样重新抛出 Go net/http 哨兵 panic（http.ErrAbortHandler）；
+// 2. 其余未捕获 panic 记录脱敏结构化日志，并输出携带 X-Trace-Id 的 500 RFC 9457 Problem Details。
+func RecoverMiddleware(catalog *Catalog, logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			defer func() {
+				if rec := recover(); rec != nil {
+					// http.ErrAbortHandler 是 Go net/http 用来主动静默中断连接的哨兵 panic，
+					// 必须原样重新抛出，不能吞掉。
+					if err, ok := rec.(error); ok && errors.Is(err, http.ErrAbortHandler) {
+						panic(rec)
+					}
+					if logger != nil {
+						logger.ErrorContext(r.Context(), "http handler panic recovered", "path", r.URL.Path, "method", r.Method)
+					}
+					WriteProblem(w, r, catalog, NewError(
+						http.StatusInternalServerError,
+						CodeSystemInternal,
+						"internal server error",
+					))
+				}
+			}()
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 
