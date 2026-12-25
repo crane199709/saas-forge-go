@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/testcontainers/testcontainers-go"
@@ -17,10 +18,50 @@ import (
 
 const containerStartupTimeout = 2 * time.Minute
 
-var (
-	cleanupMu  sync.Mutex
-	containers []testcontainers.Container
-)
+type sharedFixture[T any] struct {
+	once sync.Once
+	val  *T
+	err  error
+}
+
+func (s *sharedFixture[T]) get(t testing.TB, initFn func(ctx context.Context) (*T, error)) *T {
+	t.Helper()
+	s.once.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
+		defer cancel()
+		s.val, s.err = initFn(ctx)
+	})
+	if s.err != nil {
+		t.Fatalf("testkit: %v", s.err)
+	}
+	return s.val
+}
+
+func startAndResolvePort(
+	ctx context.Context,
+	name string,
+	req testcontainers.ContainerRequest,
+	port string,
+) (host string, mappedPort string, err error) {
+	container, err := StartContainer(ctx, testcontainers.GenericContainerRequest{
+		ContainerRequest: req,
+		Started:          true,
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("start %s container: %w", name, err)
+	}
+	registerContainer(container)
+
+	host, err = container.Host(ctx)
+	if err != nil {
+		return "", "", fmt.Errorf("%s host: %w", name, err)
+	}
+	mp, err := container.MappedPort(ctx, port)
+	if err != nil {
+		return "", "", fmt.Errorf("%s port: %w", name, err)
+	}
+	return host, mp.Port(), nil
+}
 
 // StartContainer starts a testcontainers-go container and retries transient
 // Ryuk reaper startup races that occur when `go test ./...` executes multiple
@@ -55,6 +96,11 @@ func isTransientReaperRace(err error) bool {
 		(strings.Contains(msg, `unexpected container status "created"`) ||
 			strings.Contains(msg, "already in use"))
 }
+
+var (
+	cleanupMu  sync.Mutex
+	containers []testcontainers.Container
+)
 
 func registerContainer(c testcontainers.Container) {
 	cleanupMu.Lock()

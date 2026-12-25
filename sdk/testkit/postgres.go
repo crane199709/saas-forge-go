@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"net/url"
-	"sync"
 	"testing"
 	"time"
 
@@ -41,20 +40,13 @@ type IsolatedServiceDB struct {
 	AppURL       string
 }
 
-var (
-	pgOnce    sync.Once
-	pgFixture *PostgresFixture
-	pgErr     error
-)
+var sharedPG sharedFixture[PostgresFixture]
 
 // SharedPostgres returns the process-shared PostgreSQL 17 container fixture,
 // starting it lazily on first use.
 func SharedPostgres(t testing.TB) *PostgresFixture {
 	t.Helper()
-	pgOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
-		defer cancel()
-
+	return sharedPG.get(t, func(ctx context.Context) (*PostgresFixture, error) {
 		req := testcontainers.ContainerRequest{
 			Image:        postgresImage,
 			ExposedPorts: []string{"5432/tcp"},
@@ -68,42 +60,29 @@ func SharedPostgres(t testing.TB) *PostgresFixture {
 				wait.ForListeningPort("5432/tcp"),
 			).WithDeadline(containerStartupTimeout),
 		}
-		container, err := StartContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		host, port, err := startAndResolvePort(ctx, "postgres", req, "5432/tcp")
 		if err != nil {
-			pgErr = fmt.Errorf("start postgres container: %w", err)
-			return
+			return nil, err
 		}
-		registerContainer(container)
-
-		host, err := container.Host(ctx)
-		if err != nil {
-			pgErr = fmt.Errorf("postgres host: %w", err)
-			return
-		}
-		mappedPort, err := container.MappedPort(ctx, "5432/tcp")
-		if err != nil {
-			pgErr = fmt.Errorf("postgres port: %w", err)
-			return
-		}
-		pgFixture = &PostgresFixture{
+		return &PostgresFixture{
 			Host:     host,
-			Port:     mappedPort.Port(),
-			AdminURL: postgresURL(host, mappedPort.Port(), postgresAdminUsr, postgresAdminPwd, postgresAdminDB),
-		}
+			Port:     port,
+			AdminURL: postgresURL(host, port, postgresAdminUsr, postgresAdminPwd, postgresAdminDB),
+		}, nil
 	})
-	if pgErr != nil {
-		t.Fatalf("testkit: %v", pgErr)
-	}
-	return pgFixture
+}
+
+type sqlStep struct {
+	name string
+	sql  string
 }
 
 // NewIsolatedService creates an isolated database inside the shared PostgreSQL
 // container with the target service schema, extensions.ltree, and separate
 // restricted migrator and application login roles. All resources are dropped
 // automatically when the test finishes.
+//
+// Keep the privilege model aligned with deploy/postgres/init/lib/provision-service.sql.
 func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *IsolatedServiceDB {
 	t.Helper()
 	schema := sanitizeIdentifier(serviceName)
@@ -138,69 +117,102 @@ func (f *PostgresFixture) NewIsolatedService(t testing.TB, serviceName string) *
 	}
 	defer func() { _ = dbConn.Close(ctx) }()
 
-	setupStmts := []string{
-		"REVOKE CREATE ON SCHEMA public FROM PUBLIC",
-		fmt.Sprintf("REVOKE ALL ON DATABASE %s FROM PUBLIC", pgx.Identifier{dbName}.Sanitize()),
-		"CREATE SCHEMA IF NOT EXISTS extensions",
-		"CREATE EXTENSION IF NOT EXISTS ltree SCHEMA extensions",
-		fmt.Sprintf(
-			"CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
-			pgx.Identifier{migratorRole}.Sanitize(), migratorPwd,
-		),
-		fmt.Sprintf(
-			"CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
-			pgx.Identifier{appRole}.Sanitize(), appPwd,
-		),
-		fmt.Sprintf(
-			"CREATE SCHEMA %s AUTHORIZATION %s",
-			pgx.Identifier{schema}.Sanitize(), pgx.Identifier{migratorRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"GRANT CONNECT ON DATABASE %s TO %s, %s",
-			pgx.Identifier{dbName}.Sanitize(),
-			pgx.Identifier{migratorRole}.Sanitize(),
-			pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"REVOKE ALL ON SCHEMA %s FROM PUBLIC, %s",
-			pgx.Identifier{schema}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"GRANT USAGE ON SCHEMA %s TO %s",
-			pgx.Identifier{schema}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %s",
-			pgx.Identifier{migratorRole}.Sanitize(),
-			pgx.Identifier{schema}.Sanitize(),
-			pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT USAGE, SELECT ON SEQUENCES TO %s",
-			pgx.Identifier{migratorRole}.Sanitize(),
-			pgx.Identifier{schema}.Sanitize(),
-			pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"GRANT USAGE ON SCHEMA extensions TO %s, %s",
-			pgx.Identifier{migratorRole}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"ALTER ROLE %s IN DATABASE %s SET search_path = %s, extensions",
-			pgx.Identifier{migratorRole}.Sanitize(),
-			pgx.Identifier{dbName}.Sanitize(),
-			pgx.Identifier{schema}.Sanitize(),
-		),
-		fmt.Sprintf(
-			"ALTER ROLE %s IN DATABASE %s SET search_path = %s, extensions",
-			pgx.Identifier{appRole}.Sanitize(),
-			pgx.Identifier{dbName}.Sanitize(),
-			pgx.Identifier{schema}.Sanitize(),
-		),
+	steps := []sqlStep{
+		{name: "revoke public schema create", sql: "REVOKE CREATE ON SCHEMA public FROM PUBLIC"},
+		{name: "revoke database public", sql: fmt.Sprintf("REVOKE ALL ON DATABASE %s FROM PUBLIC", pgx.Identifier{dbName}.Sanitize())},
+		{name: "create extensions schema", sql: "CREATE SCHEMA IF NOT EXISTS extensions"},
+		{name: "create ltree extension", sql: "CREATE EXTENSION IF NOT EXISTS ltree SCHEMA extensions"},
+		{
+			name: "create migrator role",
+			sql: fmt.Sprintf(
+				"CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
+				pgx.Identifier{migratorRole}.Sanitize(), migratorPwd,
+			),
+		},
+		{
+			name: "create app role",
+			sql: fmt.Sprintf(
+				"CREATE ROLE %s LOGIN PASSWORD '%s' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS",
+				pgx.Identifier{appRole}.Sanitize(), appPwd,
+			),
+		},
+		{
+			name: "create service schema",
+			sql: fmt.Sprintf(
+				"CREATE SCHEMA %s AUTHORIZATION %s",
+				pgx.Identifier{schema}.Sanitize(), pgx.Identifier{migratorRole}.Sanitize(),
+			),
+		},
+		{
+			name: "grant database connect",
+			sql: fmt.Sprintf(
+				"GRANT CONNECT ON DATABASE %s TO %s, %s",
+				pgx.Identifier{dbName}.Sanitize(),
+				pgx.Identifier{migratorRole}.Sanitize(),
+				pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "revoke schema privileges from public and app",
+			sql: fmt.Sprintf(
+				"REVOKE ALL ON SCHEMA %s FROM PUBLIC, %s",
+				pgx.Identifier{schema}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "grant schema usage to app",
+			sql: fmt.Sprintf(
+				"GRANT USAGE ON SCHEMA %s TO %s",
+				pgx.Identifier{schema}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "grant default table dml privileges to app",
+			sql: fmt.Sprintf(
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %s",
+				pgx.Identifier{migratorRole}.Sanitize(),
+				pgx.Identifier{schema}.Sanitize(),
+				pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "grant default sequence privileges to app",
+			sql: fmt.Sprintf(
+				"ALTER DEFAULT PRIVILEGES FOR ROLE %s IN SCHEMA %s GRANT USAGE, SELECT ON SEQUENCES TO %s",
+				pgx.Identifier{migratorRole}.Sanitize(),
+				pgx.Identifier{schema}.Sanitize(),
+				pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "grant extensions usage",
+			sql: fmt.Sprintf(
+				"GRANT USAGE ON SCHEMA extensions TO %s, %s",
+				pgx.Identifier{migratorRole}.Sanitize(), pgx.Identifier{appRole}.Sanitize(),
+			),
+		},
+		{
+			name: "set migrator search_path",
+			sql: fmt.Sprintf(
+				"ALTER ROLE %s IN DATABASE %s SET search_path = %s, extensions",
+				pgx.Identifier{migratorRole}.Sanitize(),
+				pgx.Identifier{dbName}.Sanitize(),
+				pgx.Identifier{schema}.Sanitize(),
+			),
+		},
+		{
+			name: "set app search_path",
+			sql: fmt.Sprintf(
+				"ALTER ROLE %s IN DATABASE %s SET search_path = %s, extensions",
+				pgx.Identifier{appRole}.Sanitize(),
+				pgx.Identifier{dbName}.Sanitize(),
+				pgx.Identifier{schema}.Sanitize(),
+			),
+		},
 	}
-	for _, stmt := range setupStmts {
-		if _, err := dbConn.Exec(ctx, stmt); err != nil {
-			t.Fatalf("testkit: provision isolated database %s failed on %q: %v", dbName, stmt, err)
+	for _, step := range steps {
+		if _, err := dbConn.Exec(ctx, step.sql); err != nil {
+			t.Fatalf("testkit: provision isolated database %s failed at step %q: %v", dbName, step.name, err)
 		}
 	}
 

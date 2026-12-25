@@ -3,7 +3,6 @@ package testkit
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -33,28 +32,18 @@ type S3Fixture struct {
 
 // IsolatedBucket represents a dedicated S3 bucket provisioned for a single test.
 type IsolatedBucket struct {
-	Endpoint  string
-	Region    string
-	AccessKey string
-	SecretKey string
-	Bucket    string
-	Client    *s3.Client
+	S3Fixture
+	Bucket string
+	Client *s3.Client
 }
 
-var (
-	s3Once    sync.Once
-	s3Fixture *S3Fixture
-	s3Err     error
-)
+var sharedS3 sharedFixture[S3Fixture]
 
 // SharedS3 returns the process-shared S3-compatible container fixture, starting
 // it lazily on first use.
 func SharedS3(t testing.TB) *S3Fixture {
 	t.Helper()
-	s3Once.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
-		defer cancel()
-
+	return sharedS3.get(t, func(ctx context.Context) (*S3Fixture, error) {
 		req := testcontainers.ContainerRequest{
 			Image:        s3Image,
 			ExposedPorts: []string{"9000/tcp"},
@@ -68,37 +57,17 @@ func SharedS3(t testing.TB) *S3Fixture {
 				wait.ForListeningPort("9000/tcp"),
 			).WithDeadline(containerStartupTimeout),
 		}
-		container, err := StartContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		host, port, err := startAndResolvePort(ctx, "s3", req, "9000/tcp")
 		if err != nil {
-			s3Err = fmt.Errorf("start s3 container: %w", err)
-			return
+			return nil, err
 		}
-		registerContainer(container)
-
-		host, err := container.Host(ctx)
-		if err != nil {
-			s3Err = fmt.Errorf("s3 host: %w", err)
-			return
-		}
-		mappedPort, err := container.MappedPort(ctx, "9000/tcp")
-		if err != nil {
-			s3Err = fmt.Errorf("s3 port: %w", err)
-			return
-		}
-		s3Fixture = &S3Fixture{
-			Endpoint:  fmt.Sprintf("http://%s:%s", host, mappedPort.Port()),
+		return &S3Fixture{
+			Endpoint:  fmt.Sprintf("http://%s:%s", host, port),
 			Region:    s3Region,
 			AccessKey: s3AccessKey,
 			SecretKey: s3SecretKey,
-		}
+		}, nil
 	})
-	if s3Err != nil {
-		t.Fatalf("testkit: %v", s3Err)
-	}
-	return s3Fixture
 }
 
 // NewIsolatedBucket creates a unique S3 bucket for the test and deletes all of
@@ -154,10 +123,7 @@ func (f *S3Fixture) NewIsolatedBucket(t testing.TB) *IsolatedBucket {
 	})
 
 	return &IsolatedBucket{
-		Endpoint:  f.Endpoint,
-		Region:    f.Region,
-		AccessKey: f.AccessKey,
-		SecretKey: f.SecretKey,
+		S3Fixture: *f,
 		Bucket:    bucket,
 		Client:    client,
 	}

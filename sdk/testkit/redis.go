@@ -3,7 +3,6 @@ package testkit
 import (
 	"context"
 	"fmt"
-	"sync"
 	"testing"
 	"time"
 
@@ -33,20 +32,13 @@ func (r *IsolatedRedis) Key(name string) string {
 	return r.Prefix + name
 }
 
-var (
-	redisOnce    sync.Once
-	redisFixture *RedisFixture
-	redisErr     error
-)
+var sharedRedis sharedFixture[RedisFixture]
 
 // SharedRedis returns the process-shared Redis 8 container fixture, starting it
 // lazily on first use.
 func SharedRedis(t testing.TB) *RedisFixture {
 	t.Helper()
-	redisOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
-		defer cancel()
-
+	return sharedRedis.get(t, func(ctx context.Context) (*RedisFixture, error) {
 		req := testcontainers.ContainerRequest{
 			Image:        redisImage,
 			ExposedPorts: []string{"6379/tcp"},
@@ -56,34 +48,14 @@ func SharedRedis(t testing.TB) *RedisFixture {
 				wait.ForListeningPort("6379/tcp"),
 			).WithDeadline(containerStartupTimeout),
 		}
-		container, err := StartContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		host, port, err := startAndResolvePort(ctx, "redis", req, "6379/tcp")
 		if err != nil {
-			redisErr = fmt.Errorf("start redis container: %w", err)
-			return
+			return nil, err
 		}
-		registerContainer(container)
-
-		host, err := container.Host(ctx)
-		if err != nil {
-			redisErr = fmt.Errorf("redis host: %w", err)
-			return
-		}
-		mappedPort, err := container.MappedPort(ctx, "6379/tcp")
-		if err != nil {
-			redisErr = fmt.Errorf("redis port: %w", err)
-			return
-		}
-		redisFixture = &RedisFixture{
-			Addr: fmt.Sprintf("%s:%s", host, mappedPort.Port()),
-		}
+		return &RedisFixture{
+			Addr: fmt.Sprintf("%s:%s", host, port),
+		}, nil
 	})
-	if redisErr != nil {
-		t.Fatalf("testkit: %v", redisErr)
-	}
-	return redisFixture
 }
 
 // NewIsolatedPrefix allocates a unique Redis key prefix and returns a ready

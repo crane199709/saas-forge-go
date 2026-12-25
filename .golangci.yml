@@ -31,14 +31,20 @@ linters:
               desc: "RocketMQ 已在 Go 架构中移除（ADR-0001），请使用 NATS JetStream"
         sdk-boundary:
           files:
+            - "**/sdk/*.go"
             - "**/sdk/**/*.go"
           deny:
             - pkg: "github.com/crane199709/saas-forge-go/services"
               desc: "Forge SDK 必须独立于平台服务，禁止依赖 services/*"
             - pkg: "github.com/crane199709/saas-forge-go/examples"
               desc: "Forge SDK 必须独立于示例服务，禁止依赖 examples/*"
+            - pkg: "github.com/crane199709/saas-forge-go/deploy"
+              desc: "Forge SDK 必须独立于仓库部署包，禁止依赖 deploy/*"
+            - pkg: "github.com/crane199709/saas-forge-go/internal"
+              desc: "Forge SDK 禁止依赖根模块 internal/*"
         gateway-boundary:
           files:
+            - "**/services/forge-gateway/*.go"
             - "**/services/forge-gateway/**/*.go"
           deny:
             - pkg: "github.com/crane199709/saas-forge-go/services/forge-core"
@@ -47,6 +53,7 @@ linters:
               desc: "forge-gateway 禁止直接导入 demo-service 代码"
         core-boundary:
           files:
+            - "**/services/forge-core/*.go"
             - "**/services/forge-core/**/*.go"
           deny:
             - pkg: "github.com/crane199709/saas-forge-go/services/forge-gateway"
@@ -55,6 +62,7 @@ linters:
               desc: "forge-core 禁止直接导入 demo-service 代码"
         demo-boundary:
           files:
+            - "**/examples/demo-service/*.go"
             - "**/examples/demo-service/**/*.go"
           deny:
             - pkg: "github.com/crane199709/saas-forge-go/services/forge-core"

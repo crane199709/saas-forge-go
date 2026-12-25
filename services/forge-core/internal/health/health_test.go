@@ -9,7 +9,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/crane199709/saas-forge-go/sdk/testkit"
-	"github.com/crane199709/saas-forge-go/services/forge-core/internal/health/sqlcgen"
+	"github.com/crane199709/saas-forge-go/services/forge-core/internal/health"
 )
 
 func TestMain(m *testing.M) {
@@ -29,7 +29,7 @@ func TestPingQueryThroughAppRole(t *testing.T) {
 	}
 	defer func() { _ = conn.Close(ctx) }()
 
-	ok, err := sqlcgen.New(conn).Ping(ctx)
+	ok, err := health.Ping(ctx, conn)
 	if err != nil {
 		t.Fatalf("sqlc Ping query failed: %v", err)
 	}

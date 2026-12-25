@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -38,20 +37,13 @@ func (s *IsolatedStream) Subject(suffix string) string {
 	return s.SubjectPrefix + "." + strings.TrimPrefix(suffix, ".")
 }
 
-var (
-	natsOnce    sync.Once
-	natsFixture *NATSFixture
-	natsErr     error
-)
+var sharedNATS sharedFixture[NATSFixture]
 
 // SharedNATS returns the process-shared NATS JetStream container fixture,
 // starting it lazily on first use.
 func SharedNATS(t testing.TB) *NATSFixture {
 	t.Helper()
-	natsOnce.Do(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), containerStartupTimeout)
-		defer cancel()
-
+	return sharedNATS.get(t, func(ctx context.Context) (*NATSFixture, error) {
 		req := testcontainers.ContainerRequest{
 			Image:        natsImage,
 			ExposedPorts: []string{"4222/tcp", "8222/tcp"},
@@ -61,34 +53,14 @@ func SharedNATS(t testing.TB) *NATSFixture {
 				wait.ForListeningPort("4222/tcp"),
 			).WithDeadline(containerStartupTimeout),
 		}
-		container, err := StartContainer(ctx, testcontainers.GenericContainerRequest{
-			ContainerRequest: req,
-			Started:          true,
-		})
+		host, port, err := startAndResolvePort(ctx, "nats", req, "4222/tcp")
 		if err != nil {
-			natsErr = fmt.Errorf("start nats container: %w", err)
-			return
+			return nil, err
 		}
-		registerContainer(container)
-
-		host, err := container.Host(ctx)
-		if err != nil {
-			natsErr = fmt.Errorf("nats host: %w", err)
-			return
-		}
-		mappedPort, err := container.MappedPort(ctx, "4222/tcp")
-		if err != nil {
-			natsErr = fmt.Errorf("nats port: %w", err)
-			return
-		}
-		natsFixture = &NATSFixture{
-			URL: fmt.Sprintf("nats://%s:%s", host, mappedPort.Port()),
-		}
+		return &NATSFixture{
+			URL: fmt.Sprintf("nats://%s:%s", host, port),
+		}, nil
 	})
-	if natsErr != nil {
-		t.Fatalf("testkit: %v", natsErr)
-	}
-	return natsFixture
 }
 
 // NewIsolatedStream creates a dedicated JetStream stream and subject namespace
