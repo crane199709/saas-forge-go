@@ -1,0 +1,22 @@
+version: "2"
+sql:
+  - engine: "postgresql"
+    schema: "services/forge-core/internal/health/sql/schema.sql"
+    queries: "services/forge-core/internal/health/sql/query.sql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "services/forge-core/internal/health/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_interface: false
+        emit_json_tags: false
+  - engine: "postgresql"
+    schema: "examples/demo-service/internal/health/sql/schema.sql"
+    queries: "examples/demo-service/internal/health/sql/query.sql"
+    gen:
+      go:
+        package: "sqlcgen"
+        out: "examples/demo-service/internal/health/sqlcgen"
+        sql_package: "pgx/v5"
+        emit_interface: false
+        emit_json_tags: false

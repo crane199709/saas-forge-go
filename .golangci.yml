@@ -1,0 +1,65 @@
+version: "2"
+
+run:
+  timeout: 5m
+
+linters:
+  default: standard
+  enable:
+    - depguard
+    - misspell
+    - rowserrcheck
+    - sqlclosecheck
+  settings:
+    depguard:
+      rules:
+        forbidden-stack:
+          files:
+            - "$all"
+          deny:
+            - pkg: "gorm.io/gorm"
+              desc: "隐式 SQL ORM 禁止引入，请使用 pgx/v5 + sqlc 或 SDK 参数化构造器"
+            - pkg: "entgo.io/ent"
+              desc: "隐式 SQL ORM 禁止引入，请使用 pgx/v5 + sqlc 或 SDK 参数化构造器"
+            - pkg: "github.com/uptrace/bun"
+              desc: "隐式 SQL ORM 禁止引入，请使用 pgx/v5 + sqlc 或 SDK 参数化构造器"
+            - pkg: "github.com/nacos-group/nacos-sdk-go"
+              desc: "Nacos 已在 Go 架构中移除（ADR-0001），禁止引入"
+            - pkg: "github.com/apache/rocketmq-clients"
+              desc: "RocketMQ 已在 Go 架构中移除（ADR-0001），请使用 NATS JetStream"
+            - pkg: "github.com/apache/rocketmq-client-go"
+              desc: "RocketMQ 已在 Go 架构中移除（ADR-0001），请使用 NATS JetStream"
+        sdk-boundary:
+          files:
+            - "**/sdk/**/*.go"
+          deny:
+            - pkg: "github.com/crane199709/saas-forge-go/services"
+              desc: "Forge SDK 必须独立于平台服务，禁止依赖 services/*"
+            - pkg: "github.com/crane199709/saas-forge-go/examples"
+              desc: "Forge SDK 必须独立于示例服务，禁止依赖 examples/*"
+        gateway-boundary:
+          files:
+            - "**/services/forge-gateway/**/*.go"
+          deny:
+            - pkg: "github.com/crane199709/saas-forge-go/services/forge-core"
+              desc: "forge-gateway 禁止直接导入 forge-core 内部代码，须通过 HTTP/OpenAPI 通信"
+            - pkg: "github.com/crane199709/saas-forge-go/examples/demo-service"
+              desc: "forge-gateway 禁止直接导入 demo-service 代码"
+        core-boundary:
+          files:
+            - "**/services/forge-core/**/*.go"
+          deny:
+            - pkg: "github.com/crane199709/saas-forge-go/services/forge-gateway"
+              desc: "forge-core 禁止直接导入 forge-gateway 内部代码"
+            - pkg: "github.com/crane199709/saas-forge-go/examples/demo-service"
+              desc: "forge-core 禁止直接导入 demo-service 代码"
+        demo-boundary:
+          files:
+            - "**/examples/demo-service/**/*.go"
+          deny:
+            - pkg: "github.com/crane199709/saas-forge-go/services/forge-core"
+              desc: "demo-service 须仅通过 Forge SDK 与 HTTP 契约接入，禁止导入 forge-core"
+            - pkg: "github.com/crane199709/saas-forge-go/services/forge-gateway"
+              desc: "demo-service 须仅通过 Forge SDK 与 HTTP 契约接入，禁止导入 forge-gateway"
+  exclusions:
+    generated: strict
