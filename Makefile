@@ -16,12 +16,25 @@ infra-reset:
 build:
 	go build ./...
 	cd sdk && GOWORK=off go build ./...
+	cd sdk/testkit && GOWORK=off go build ./...
 
 check-sdk-deps:
 	@echo "==> Checking SDK standalone build and dependency isolation"
 	cd sdk && GOWORK=off go build ./...
-	@if (cd sdk && GOWORK=off go list -m all | grep -E '^github\.com/crane199709/saas-forge-go( |$$)'); then \
+	cd sdk/testkit && GOWORK=off go build ./...
+	@set -euo pipefail; \
+	sdk_mods=$$(cd sdk && GOWORK=off go list -test -deps -f '{{with .Module}}{{.Path}}{{end}}' ./... | sort -u); \
+	if echo "$$sdk_mods" | grep -qE '^github\.com/crane199709/saas-forge-go$$'; then \
 		echo "ERROR: sdk module must not depend on the platform root module"; \
+		exit 1; \
+	fi; \
+	if echo "$$sdk_mods" | grep -qE '^github\.com/(crane199709/saas-forge-go/sdk/testkit|testcontainers/testcontainers-go)$$'; then \
+		echo "ERROR: sdk module must not depend on sdk/testkit or testcontainers-go"; \
+		exit 1; \
+	fi; \
+	testkit_mods=$$(cd sdk/testkit && GOWORK=off go list -test -deps -f '{{with .Module}}{{.Path}}{{end}}' ./... | sort -u); \
+	if echo "$$testkit_mods" | grep -qE '^github\.com/crane199709/saas-forge-go$$'; then \
+		echo "ERROR: sdk/testkit module must not depend on the platform root module"; \
 		exit 1; \
 	fi
 
@@ -31,6 +44,7 @@ check-guards:
 lint: check-guards
 	golangci-lint run ./...
 	cd sdk && GOWORK=off golangci-lint run --config ../.golangci.yml ./...
+	cd sdk/testkit && GOWORK=off golangci-lint run --config ../../.golangci.yml ./...
 
 sqlc-generate:
 	sqlc generate
@@ -43,6 +57,7 @@ sqlc-verify:
 test:
 	go test -race ./...
 	cd sdk && GOWORK=off go test -race ./...
+	cd sdk/testkit && GOWORK=off go test -race ./...
 
 verify-baseline:
 	./scripts/verify-baseline.sh
