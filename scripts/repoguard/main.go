@@ -69,6 +69,13 @@ func run(root string, now time.Time, stdout, stderr io.Writer) error {
 	}
 	all = append(all, vSQLC...)
 
+	vDepguard, err := checkDepguardRootGlobs(absRoot)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "repoguard: 执行 depguard-root-glob 检查失败: %v\n", err)
+		return err
+	}
+	all = append(all, vDepguard...)
+
 	if len(all) > 0 {
 		sort.Slice(all, func(i, j int) bool {
 			if all[i].File != all[j].File {
@@ -343,6 +350,65 @@ func checkSQLCInternalOut(root string) ([]violation, error) {
 					idx+1, out,
 				),
 			})
+		}
+	}
+	return violations, nil
+}
+
+// golangciConfig 仅解析 .golangci.yml 中 depguard 规则的文件匹配模式。
+type golangciConfig struct {
+	Linters struct {
+		Settings struct {
+			Depguard struct {
+				Rules map[string]struct {
+					Files []string `yaml:"files"`
+				} `yaml:"rules"`
+			} `yaml:"depguard"`
+		} `yaml:"settings"`
+	} `yaml:"linters"`
+}
+
+// checkDepguardRootGlobs 校验 .golangci.yml 的 depguard 规则：
+// 若某条规则包含 "/**/<dir>/**/*.go"（只匹配子目录），必须同时列出对应的 "/**/<dir>/*.go"，
+// 防止模块根目录的 *.go 文件（如 sdk/version.go）静默绕过依赖边界检查。
+func checkDepguardRootGlobs(root string) ([]violation, error) {
+	cfgPath := filepath.Join(root, ".golangci.yml")
+	raw, err := os.ReadFile(cfgPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("读取 .golangci.yml 失败: %w", err)
+	}
+
+	var cfg golangciConfig
+	if err := yaml.Unmarshal(raw, &cfg); err != nil {
+		return nil, fmt.Errorf("解析 .golangci.yml 失败: %w", err)
+	}
+
+	var violations []violation
+	for ruleName, rule := range cfg.Linters.Settings.Depguard.Rules {
+		present := make(map[string]bool, len(rule.Files))
+		for _, f := range rule.Files {
+			present[strings.TrimSpace(f)] = true
+		}
+		for _, f := range rule.Files {
+			trimmed := strings.TrimSpace(f)
+			if !strings.HasSuffix(trimmed, "/**/*.go") {
+				continue
+			}
+			// 若是取反排除模式（如 "!**/foo/**/*.go"），则要求配套 "!**/foo/*.go"。
+			wantRoot := strings.TrimSuffix(trimmed, "/**/*.go") + "/*.go"
+			if !present[wantRoot] {
+				violations = append(violations, violation{
+					File: ".golangci.yml",
+					Rule: "depguard-root-glob",
+					Message: fmt.Sprintf(
+						"depguard 规则 %q 包含 %q 但缺少根目录匹配 %q，模块顶层 *.go 文件会绕过边界检查；请在 files 中补齐 %q",
+						ruleName, trimmed, wantRoot, wantRoot,
+					),
+				})
+			}
 		}
 	}
 	return violations, nil

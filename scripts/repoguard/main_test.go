@@ -142,3 +142,36 @@ sql:
 		t.Errorf("unexpected violation message: %s", violations[0].Message)
 	}
 }
+
+// TestCheckDepguardRootGlobs_RejectsRealPastMissingRootGlobs 复现提交 9c5e06c 的真实 .golangci.yml 缺陷，
+// 验证只写 **/<dir>/**/*.go 而漏写 **/<dir>/*.go 时会被拦截。
+func TestCheckDepguardRootGlobs_RejectsRealPastMissingRootGlobs(t *testing.T) {
+	dir := t.TempDir()
+	badCfg := `version: "2"
+linters:
+  settings:
+    depguard:
+      rules:
+        sdk-boundary:
+          files:
+            - "**/sdk/**/*.go"
+        core-boundary:
+          files:
+            - "**/services/forge-core/*.go"
+            - "**/services/forge-core/**/*.go"
+`
+	if err := os.WriteFile(filepath.Join(dir, ".golangci.yml"), []byte(badCfg), 0o600); err != nil {
+		t.Fatalf("write .golangci.yml: %v", err)
+	}
+
+	violations, err := checkDepguardRootGlobs(dir)
+	if err != nil {
+		t.Fatalf("checkDepguardRootGlobs error: %v", err)
+	}
+	if len(violations) != 1 {
+		t.Fatalf("expected 1 violation, got %d: %v", len(violations), violations)
+	}
+	if !strings.Contains(violations[0].Message, "**/sdk/*.go") {
+		t.Errorf("unexpected violation message: %s", violations[0].Message)
+	}
+}
